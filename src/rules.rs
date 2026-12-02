@@ -179,7 +179,18 @@ impl RuleSet {
         })
     }
 
-    fn from_entries(entries: &[(String, String)]) -> Self {
+    /// Build a rule set from in-memory text.  Exposed for fuzzing and tests.
+    pub fn parse_text(text: &str) -> Self {
+        let entries: Vec<(String, String)> = text
+            .lines()
+            .map(|line| ("memory".to_string(), line.to_string()))
+            .collect();
+        Self::from_entries(&entries)
+    }
+
+    /// Build a rule set from in-memory `(source, line)` pairs.  Exposed for
+    /// fuzzing and tests.
+    pub fn from_entries(entries: &[(String, String)]) -> Self {
         let badfilters: HashSet<String> = entries
             .iter()
             .filter_map(|(_, line)| badfilter_key(line))

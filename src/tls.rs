@@ -1,6 +1,6 @@
-//! TLS material loading for the inbound DoT and DoH listeners.
+//! TLS material loading for the inbound DoT, DoQ and DoH listeners.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use tokio_rustls::rustls::{
@@ -47,6 +47,23 @@ pub fn load_server_config(
         })?;
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
     Ok(Arc::new(config))
+}
+
+/// Build a QUIC server configuration for the DoQ listener (RFC 9250).
+pub fn load_quic_server_config(cert: &Path, key: &Path) -> Result<quinn::ServerConfig> {
+    let tls = load_server_config(cert, key, &[b"doq"])?;
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+        .context("QUIC needs a TLS 1.3 cipher suite supported by the ring provider")?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(64u32.into());
+    transport.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(Duration::from_secs(300))
+            .context("invalid QUIC idle timeout")?,
+    ));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
 }
 
 fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {

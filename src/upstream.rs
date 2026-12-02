@@ -3,15 +3,26 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context, Result};
-use hickory_proto::op::{Edns, Message, MessageType, ResponseCode};
+use futures_util::{
+    stream::{self, Stream},
+    StreamExt,
+};
+use hickory_net::{
+    dnssec::DnssecDnsHandle, runtime::TokioRuntimeProvider, xfer::DnsHandle, NetError,
+};
+use hickory_proto::{
+    op::{DnsRequest, DnsRequestOptions, DnsResponse, Edns, Message, MessageType, ResponseCode},
+    rr::RecordType,
+};
 use rand::seq::SliceRandom;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -31,13 +42,60 @@ const UPSTREAM_EDNS_PAYLOAD: u16 = 1232;
 const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 
 pub struct Resolver {
-    upstreams: Vec<Upstream>,
-    priority: Priority,
+    exchanger: Exchanger,
     dnssec: DnssecMode,
+    validator: DnssecDnsHandle<ForwardHandle>,
+}
+
+/// Everything needed to exchange a prepared query with the configured
+/// upstreams.  It is separate from [`Resolver`] so the DNSSEC validation
+/// handle can hold a clone without creating a reference cycle.
+#[derive(Clone)]
+struct Exchanger {
+    upstreams: Arc<Vec<Upstream>>,
+    priority: Priority,
     timeout: Duration,
     doh: DohClients,
+    doq: DoqClients,
     tls: TlsConnector,
-    round_robin: AtomicUsize,
+    round_robin: Arc<AtomicUsize>,
+}
+
+/// [`DnsHandle`] adapter used by hickory's DNSSEC validator.  Every DNSKEY,
+/// DS and NSEC lookup it performs is forwarded through the normal upstream
+/// selection with the DO bit set.
+#[derive(Clone)]
+struct ForwardHandle {
+    exchanger: Exchanger,
+}
+
+impl DnsHandle for ForwardHandle {
+    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send>>;
+    type Runtime = TokioRuntimeProvider;
+
+    fn send(&self, request: DnsRequest) -> Self::Response {
+        let (mut message, _options) = request.into_parts();
+        message.metadata.authentic_data = false;
+        // Ask for unvalidated data with signatures included.  If the upstream
+        // resolver has already validated the answer this is harmless, and it
+        // prevents a validating upstream from turning bogus data into SERVFAIL
+        // before we get a chance to inspect the signatures ourselves.
+        message.metadata.checking_disabled = true;
+        message
+            .edns
+            .get_or_insert_with(Edns::new)
+            .set_dnssec_ok(true);
+
+        let exchanger = self.exchanger.clone();
+        Box::pin(stream::once(async move {
+            let answer = exchanger
+                .resolve_message(message)
+                .await
+                .map_err(|error| NetError::Msg(format!("{error:#}")))?;
+            let wire = answer.response.to_vec().map_err(NetError::Proto)?;
+            DnsResponse::from_buffer(wire).map_err(NetError::Proto)
+        }))
+    }
 }
 
 /// Reqwest clients used for DoH.  Tables that list plain addresses next to a
@@ -65,11 +123,94 @@ fn doh_key(host: &str, hints: &[IpAddr]) -> String {
     key
 }
 
+/// Shared QUIC endpoints and pooled DoQ connections (RFC 9250).  Connections
+/// are created lazily and reused for later queries to the same server.
+#[derive(Clone)]
+struct DoqClients {
+    config: Arc<quinn::ClientConfig>,
+    state: Arc<Mutex<DoqState>>,
+}
+
+#[derive(Default)]
+struct DoqState {
+    ipv4: Option<quinn::Endpoint>,
+    ipv6: Option<quinn::Endpoint>,
+    connections: HashMap<(String, SocketAddr), quinn::Connection>,
+}
+
+type DoqKey = (String, SocketAddr);
+
+impl DoqClients {
+    fn new(config: quinn::ClientConfig) -> Self {
+        Self {
+            config: Arc::new(config),
+            state: Arc::new(Mutex::new(DoqState::default())),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, DoqState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn endpoint_for(&self, address: SocketAddr) -> Result<quinn::Endpoint> {
+        let mut state = self.state();
+        let slot = if address.is_ipv6() {
+            &mut state.ipv6
+        } else {
+            &mut state.ipv4
+        };
+        if let Some(endpoint) = slot {
+            return Ok(endpoint.clone());
+        }
+
+        let bind_address = if address.is_ipv6() {
+            SocketAddr::new(IpAddr::from([0u16; 8]), 0)
+        } else {
+            SocketAddr::new(IpAddr::from([0u8; 4]), 0)
+        };
+        let mut endpoint =
+            quinn::Endpoint::client(bind_address).context("failed to bind DoQ client socket")?;
+        endpoint.set_default_client_config((*self.config).clone());
+        *slot = Some(endpoint.clone());
+        Ok(endpoint)
+    }
+
+    fn cached(&self, key: &DoqKey) -> Option<quinn::Connection> {
+        let mut state = self.state();
+        match state.connections.get(key) {
+            Some(connection) if connection.close_reason().is_none() => Some(connection.clone()),
+            Some(_) => {
+                state.connections.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn store(&self, key: DoqKey, connection: quinn::Connection) -> quinn::Connection {
+        let mut state = self.state();
+        if let Some(existing) = state.connections.get(&key) {
+            if existing.close_reason().is_none() {
+                return existing.clone();
+            }
+        }
+        state.connections.insert(key, connection.clone());
+        connection
+    }
+
+    fn invalidate(&self, key: &DoqKey) {
+        self.state().connections.remove(key);
+    }
+}
+
 /// A successful upstream exchange together with the endpoint that produced it.
+/// `upstream` is absent when the answer came from the local DNSSEC validator.
 #[derive(Debug, Clone)]
 pub struct ResolvedAnswer {
     pub response: Message,
-    pub upstream: Upstream,
+    pub upstream: Option<Upstream>,
 }
 
 impl Resolver {
@@ -117,31 +258,129 @@ impl Resolver {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-        let tls_config = ClientConfig::builder_with_provider(provider)
+        let tls_config = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .context("failed to configure TLS")?
             .with_root_certificates(roots)
             .with_no_client_auth();
 
-        Ok(Self {
-            upstreams,
+        let mut quic_roots = RootCertStore::empty();
+        quic_roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut quic_tls = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .context("failed to configure DoQ TLS")?
+            .with_root_certificates(quic_roots)
+            .with_no_client_auth();
+        quic_tls.alpn_protocols = vec![b"doq".to_vec()];
+        let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(quic_tls)
+            .context("failed to configure DoQ client TLS")?;
+        let mut doq_config = quinn::ClientConfig::new(Arc::new(quic_crypto));
+        let mut doq_transport = quinn::TransportConfig::default();
+        doq_transport.max_idle_timeout(Some(
+            quinn::IdleTimeout::try_from(timeout.max(Duration::from_secs(30)))
+                .context("invalid DoQ idle timeout")?,
+        ));
+        doq_transport.keep_alive_interval(Some(Duration::from_secs(15)));
+        doq_config.transport_config(Arc::new(doq_transport));
+
+        let exchanger = Exchanger {
+            upstreams: Arc::new(upstreams),
             priority: config.dns.priority,
-            dnssec: config.dns.dnssec,
             timeout,
             doh: DohClients { fallback, hinted },
+            doq: DoqClients::new(doq_config),
             tls: TlsConnector::from(Arc::new(tls_config)),
-            round_robin: AtomicUsize::new(0),
+            round_robin: Arc::new(AtomicUsize::new(0)),
+        };
+        let validator = DnssecDnsHandle::new(ForwardHandle {
+            exchanger: exchanger.clone(),
+        });
+
+        Ok(Self {
+            exchanger,
+            dnssec: config.dns.dnssec,
+            validator,
         })
     }
 
     /// Forward a client query upstream according to the configured priority
-    /// and domain rules.
+    /// and domain rules.  In `enforce` mode the answer is validated locally
+    /// (unless the client set CD) and bogus answers become an error.
     pub async fn resolve(
         &self,
         client_query: &Message,
         client_dnssec_ok: bool,
     ) -> Result<ResolvedAnswer> {
         let query = upstream_query(client_query, self.dnssec, client_dnssec_ok);
+        if self.dnssec == DnssecMode::Enforce && !client_query.metadata.checking_disabled {
+            return self.resolve_validated(query).await;
+        }
+        self.exchanger.resolve_message(query).await
+    }
+
+    /// Validate a prepared query with hickory's DNSSEC chain-of-trust code.
+    /// The recursive DNSKEY/DS/NSEC lookups are forwarded through the same
+    /// upstream selection as ordinary queries.
+    async fn resolve_validated(&self, mut query: Message) -> Result<ResolvedAnswer> {
+        // Suppress filtering by a validating forwarder: local validation needs
+        // the original RRSIG and NSEC records even when the answer is bogus.
+        query.metadata.checking_disabled = true;
+        query.edns.get_or_insert_with(Edns::new).set_dnssec_ok(true);
+
+        let mut options = DnsRequestOptions::default();
+        options.use_edns = true;
+        options.edns_set_dnssec_ok = true;
+        options.recursion_desired = true;
+
+        let request = DnsRequest::new(query, options);
+        let mut responses = self.validator.send(request);
+        let response = responses
+            .next()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("DNSSEC validator returned no response"))?
+            .map_err(|error| anyhow::anyhow!("DNSSEC validation failed: {error}"))?;
+
+        let mut message = response.into_message();
+        let records = || {
+            message
+                .answers
+                .iter()
+                .chain(message.authorities.iter())
+                .filter(|record| {
+                    !matches!(record.record_type(), RecordType::OPT | RecordType::RRSIG)
+                })
+        };
+        // hickory marks each RRset with its proof.  It can still return a
+        // response whose records are Bogus, so reject those explicitly.
+        let bogus: Vec<String> = message
+            .answers
+            .iter()
+            .chain(message.authorities.iter())
+            .filter(|record| record.record_type() != RecordType::OPT && record.proof.is_bogus())
+            .map(|record| format!("{} {:?}", record.name, record.record_type()))
+            .collect();
+        if !bogus.is_empty() {
+            bail!(
+                "DNSSEC validation failed: bogus records: {}",
+                bogus.join(", ")
+            );
+        }
+        // Report AD only when every answer and authority RRset is provably
+        // secure.  Insecure (unsigned) zones are accepted but not advertised
+        // as authentic.
+        let secure = records().all(|record| record.proof.is_secure());
+        message.metadata.authentic_data = secure;
+
+        Ok(ResolvedAnswer {
+            response: message,
+            upstream: None,
+        })
+    }
+}
+
+impl Exchanger {
+    /// Select upstreams for a prepared query and exchange it.
+    async fn resolve_message(&self, query: Message) -> Result<ResolvedAnswer> {
         let name = query
             .queries
             .first()
@@ -196,7 +435,16 @@ impl Resolver {
         let mut last_retryable = None;
 
         for upstream in candidates {
-            match exchange(upstream, query, self.timeout, &self.doh, &self.tls).await {
+            match exchange(
+                upstream,
+                query,
+                self.timeout,
+                &self.doh,
+                &self.doq,
+                &self.tls,
+            )
+            .await
+            {
                 Ok(response) => {
                     if retryable_response(&response) {
                         warn!(
@@ -208,7 +456,7 @@ impl Resolver {
                     } else {
                         return Ok(ResolvedAnswer {
                             response,
-                            upstream: upstream.clone(),
+                            upstream: Some(upstream.clone()),
                         });
                     }
                 }
@@ -225,7 +473,10 @@ impl Resolver {
         }
 
         if let Some((response, upstream)) = last_retryable {
-            return Ok(ResolvedAnswer { response, upstream });
+            return Ok(ResolvedAnswer {
+                response,
+                upstream: Some(upstream),
+            });
         }
 
         bail!("all upstream attempts failed: {}", errors.join("; "))
@@ -243,10 +494,11 @@ impl Resolver {
             let upstream = upstream.clone();
             let query = query.clone();
             let doh = self.doh.clone();
+            let doq = self.doq.clone();
             let tls = self.tls.clone();
             let timeout = self.timeout;
             tasks.spawn(async move {
-                let response = exchange(&upstream, &query, timeout, &doh, &tls).await;
+                let response = exchange(&upstream, &query, timeout, &doh, &doq, &tls).await;
                 (upstream, response)
             });
         }
@@ -259,7 +511,10 @@ impl Resolver {
                         last_retryable = Some((response, upstream));
                     } else {
                         tasks.abort_all();
-                        return Ok(ResolvedAnswer { response, upstream });
+                        return Ok(ResolvedAnswer {
+                            response,
+                            upstream: Some(upstream),
+                        });
                     }
                 }
                 Ok((upstream, Err(error))) => {
@@ -276,7 +531,10 @@ impl Resolver {
         }
 
         if let Some((response, upstream)) = last_retryable {
-            return Ok(ResolvedAnswer { response, upstream });
+            return Ok(ResolvedAnswer {
+                response,
+                upstream: Some(upstream),
+            });
         }
 
         bail!("all upstream attempts failed: {}", errors.join("; "))
@@ -288,8 +546,15 @@ async fn exchange(
     query: &Message,
     timeout: Duration,
     doh: &DohClients,
+    doq: &DoqClients,
     tls: &TlsConnector,
 ) -> Result<Message> {
+    // RFC 9250 requires the DNS message ID to be zero on DoQ streams.
+    let mut query = query.clone();
+    if matches!(&upstream.transport, Transport::Doq { .. }) {
+        query.metadata.id = 0;
+    }
+
     let wire = query.to_vec().context("failed to encode upstream query")?;
     if wire.len() > MAX_DNS_MESSAGE {
         bail!("upstream query is too large");
@@ -299,7 +564,10 @@ async fn exchange(
         match &upstream.transport {
             Transport::Udp { address } => exchange_udp(*address, &wire).await,
             Transport::Dot { host, port, hints } => {
-                exchange_dot(tls, host, *port, hints, &wire).await
+                exchange_dot(tls, host, *port, hints, &wire, timeout).await
+            }
+            Transport::Doq { host, port, hints } => {
+                exchange_doq(doq, host, *port, hints, &wire, timeout).await
             }
             Transport::Doh { url, hints } => exchange_doh(doh, url, hints, &wire).await,
         }
@@ -313,7 +581,7 @@ async fn exchange(
 
     let response =
         Message::from_vec(&raw).context("upstream returned an unparsable DNS message")?;
-    validate_response(query, &response)?;
+    validate_response(&query, &response)?;
     Ok(response)
 }
 
@@ -367,7 +635,9 @@ async fn exchange_dot(
     port: u16,
     hints: &[IpAddr],
     wire: &[u8],
+    timeout: Duration,
 ) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
     let literal = host.parse::<IpAddr>().ok();
     let mut attempts: Vec<SocketAddr> = Vec::new();
 
@@ -385,10 +655,22 @@ async fn exchange_dot(
     }
 
     let mut last_error = None;
-    for address in &attempts {
-        match exchange_dot_at(connector, host, *address, wire).await {
+    for (index, address) in attempts.iter().enumerate() {
+        match attempt_dot(
+            connector,
+            host,
+            *address,
+            wire,
+            deadline,
+            attempts.len() - index,
+        )
+        .await
+        {
             Ok(raw) => return Ok(raw),
-            Err(error) => last_error = Some(error),
+            Err(error) => {
+                debug!(host = %host, %address, %error, "DoT address failed");
+                last_error = Some(error);
+            }
         }
     }
 
@@ -403,15 +685,26 @@ async fn exchange_dot(
     );
 
     // Fall back to the system resolver, for example when the plain addresses
-    // in the same table belong to a different provider.
-    let resolved = lookup_host((host, port))
+    // in the same table belong to a different provider.  Resolution results
+    // are collected first so each address gets a share of the remaining
+    // timeout; otherwise an unreachable IPv6 address can consume the whole
+    // budget and prevent the working IPv4 address from being tried.
+    let resolved: Vec<SocketAddr> = lookup_host((host, port))
         .await
-        .with_context(|| format!("failed to resolve DoT host {host}"))?;
-    for address in resolved {
-        if attempts.contains(&address) {
-            continue;
-        }
-        match exchange_dot_at(connector, host, address, wire).await {
+        .with_context(|| format!("failed to resolve DoT host {host}"))?
+        .filter(|address| !attempts.contains(address))
+        .collect();
+    for (index, address) in resolved.iter().enumerate() {
+        match attempt_dot(
+            connector,
+            host,
+            *address,
+            wire,
+            deadline,
+            resolved.len() - index,
+        )
+        .await
+        {
             Ok(raw) => return Ok(raw),
             Err(error) => {
                 debug!(host = %host, %address, %error, "DoT address failed");
@@ -424,6 +717,34 @@ async fn exchange_dot(
         return Err(error);
     }
     bail!("DoT host {host} has no address")
+}
+
+/// Runs one address attempt with a share of the remaining exchange budget.
+/// A hostname can resolve to several IPv4 and IPv6 addresses; without this a
+/// single black-holed address (commonly an unreachable IPv6 route) would use
+/// the entire timeout and failover would never reach a working address.
+fn attempt_timeout(deadline: Instant, attempts_left: usize) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return None;
+    }
+    Some((left / attempts_left.max(1) as u32).max(Duration::from_millis(250)))
+}
+
+async fn attempt_dot(
+    connector: &TlsConnector,
+    host: &str,
+    address: SocketAddr,
+    wire: &[u8],
+    deadline: Instant,
+    attempts_left: usize,
+) -> Result<Vec<u8>> {
+    let Some(per_attempt) = attempt_timeout(deadline, attempts_left) else {
+        bail!("DoT exchange deadline exceeded");
+    };
+    tokio::time::timeout(per_attempt, exchange_dot_at(connector, host, address, wire))
+        .await
+        .with_context(|| format!("DoT attempt to {host} ({address}) timed out"))?
 }
 
 async fn exchange_dot_at(
@@ -446,6 +767,164 @@ async fn exchange_dot_at(
 
     write_frame(&mut stream, wire).await?;
     read_frame(&mut stream).await
+}
+
+async fn exchange_doq(
+    clients: &DoqClients,
+    host: &str,
+    port: u16,
+    hints: &[IpAddr],
+    wire: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let literal = host.parse::<IpAddr>().ok();
+    let mut attempts: Vec<SocketAddr> = Vec::new();
+
+    if let Some(address) = literal {
+        attempts.push(SocketAddr::new(address, port));
+    } else {
+        for hint in hints {
+            let address = SocketAddr::new(*hint, port);
+            if !attempts.contains(&address) {
+                attempts.push(address);
+            }
+        }
+    }
+
+    let mut last_error = None;
+    for (index, address) in attempts.iter().enumerate() {
+        match attempt_doq(
+            clients,
+            host,
+            *address,
+            wire,
+            deadline,
+            attempts.len() - index,
+        )
+        .await
+        {
+            Ok(raw) => return Ok(raw),
+            Err(error) => {
+                debug!(host = %host, %address, %error, "DoQ address failed");
+                last_error = Some(error);
+            }
+        }
+    }
+
+    if literal.is_some() {
+        return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("DoQ host {host} is unusable")));
+    }
+
+    debug!(
+        host = %host,
+        error = ?last_error,
+        "hinted DoQ addresses failed, falling back to system resolution"
+    );
+
+    // Collect the resolution results before trying them so that every address
+    // gets a share of the remaining timeout.  This matters for hosts whose
+    // AAAA records are listed first but are unreachable from the current
+    // network; previously the first QUIC handshake could consume the entire
+    // budget and the IPv4 addresses were never attempted.
+    let resolved: Vec<SocketAddr> = lookup_host((host, port))
+        .await
+        .with_context(|| format!("failed to resolve DoQ host {host}"))?
+        .filter(|address| !attempts.contains(address))
+        .collect();
+    for (index, address) in resolved.iter().enumerate() {
+        match attempt_doq(
+            clients,
+            host,
+            *address,
+            wire,
+            deadline,
+            resolved.len() - index,
+        )
+        .await
+        {
+            Ok(raw) => return Ok(raw),
+            Err(error) => {
+                debug!(host = %host, %address, %error, "DoQ address failed");
+                last_error = Some(error);
+            }
+        }
+    }
+
+    if let Some(error) = last_error {
+        return Err(error);
+    }
+    bail!("DoQ host {host} has no address")
+}
+
+async fn attempt_doq(
+    clients: &DoqClients,
+    host: &str,
+    address: SocketAddr,
+    wire: &[u8],
+    deadline: Instant,
+    attempts_left: usize,
+) -> Result<Vec<u8>> {
+    let Some(per_attempt) = attempt_timeout(deadline, attempts_left) else {
+        bail!("DoQ exchange deadline exceeded");
+    };
+    tokio::time::timeout(per_attempt, exchange_doq_at(clients, host, address, wire))
+        .await
+        .with_context(|| format!("DoQ attempt to {host} ({address}) timed out"))?
+}
+
+async fn exchange_doq_at(
+    clients: &DoqClients,
+    host: &str,
+    address: SocketAddr,
+    wire: &[u8],
+) -> Result<Vec<u8>> {
+    let key: DoqKey = (host.to_ascii_lowercase(), address);
+    let mut last_error = None;
+
+    for attempt in 0..2 {
+        let connection = match clients.cached(&key) {
+            Some(connection) => connection,
+            None => {
+                let endpoint = clients.endpoint_for(address)?;
+                let connecting = endpoint.connect(address, host).with_context(|| {
+                    format!("failed to start DoQ connection to {host} ({address})")
+                })?;
+                let connection = connecting
+                    .await
+                    .with_context(|| format!("DoQ handshake with {host} ({address}) failed"))?;
+                clients.store(key.clone(), connection)
+            }
+        };
+
+        match doq_query(&connection, wire).await {
+            Ok(raw) => return Ok(raw),
+            Err(error) => {
+                debug!(host = %host, %address, %error, "DoQ query failed");
+                clients.invalidate(&key);
+                last_error = Some(error);
+                if attempt == 1 {
+                    break;
+                }
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("DoQ query to {host} failed")))
+}
+
+async fn doq_query(connection: &quinn::Connection, wire: &[u8]) -> Result<Vec<u8>> {
+    let (mut send, mut recv) = connection
+        .open_bi()
+        .await
+        .context("failed to open DoQ stream")?;
+    write_frame(&mut send, wire).await?;
+    send.finish().context("failed to finish DoQ stream")?;
+    let raw = read_frame(&mut recv).await?;
+    if raw.is_empty() {
+        bail!("DoQ server returned an empty response");
+    }
+    Ok(raw)
 }
 
 async fn exchange_doh(
@@ -489,14 +968,24 @@ async fn doh_request(http: &reqwest::Client, url: &Url, wire: &[u8]) -> Result<V
         bail!("DoH server {url} returned HTTP {status}");
     }
 
-    let body = response
-        .bytes()
-        .await
-        .with_context(|| format!("failed to read DoH response from {url}"))?;
-    if body.len() > MAX_DNS_MESSAGE {
-        bail!("DoH response from {url} is too large");
+    // Never buffer an arbitrary amount of data from a remote server: enforce
+    // the DNS message limit while the body is still streaming.
+    if let Some(length) = response.content_length() {
+        if length > MAX_DNS_MESSAGE as u64 {
+            bail!("DoH response from {url} is too large");
+        }
     }
-    Ok(body.to_vec())
+
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| format!("failed to read DoH response from {url}"))?;
+        if body.len().saturating_add(chunk.len()) > MAX_DNS_MESSAGE {
+            bail!("DoH response from {url} is too large");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 async fn write_frame<W>(writer: &mut W, wire: &[u8]) -> Result<()>
@@ -504,17 +993,17 @@ where
     W: AsyncWrite + Unpin,
 {
     if wire.len() > MAX_DNS_MESSAGE {
-        bail!("DNS message is too large for TCP framing");
+        bail!("DNS message is too large for length-prefixed framing");
     }
     writer
         .write_all(&(wire.len() as u16).to_be_bytes())
         .await
-        .context("failed to write TCP frame length")?;
+        .context("failed to write DNS frame length")?;
     writer
         .write_all(wire)
         .await
-        .context("failed to write TCP frame")?;
-    writer.flush().await.context("failed to flush TCP frame")?;
+        .context("failed to write DNS frame")?;
+    writer.flush().await.context("failed to flush DNS frame")?;
     Ok(())
 }
 
@@ -526,17 +1015,17 @@ where
     reader
         .read_exact(&mut length)
         .await
-        .context("failed to read TCP frame length")?;
+        .context("failed to read DNS frame length")?;
     let length = u16::from_be_bytes(length) as usize;
     if length == 0 {
-        bail!("received an empty TCP frame");
+        bail!("received an empty DNS frame");
     }
 
     let mut buffer = vec![0u8; length];
     reader
         .read_exact(&mut buffer)
         .await
-        .context("failed to read TCP frame")?;
+        .context("failed to read DNS frame")?;
     Ok(buffer)
 }
 
@@ -607,4 +1096,26 @@ fn retryable_response(response: &Message) -> bool {
             | ResponseCode::NotImp
             | ResponseCode::FormErr
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attempt_timeout_is_shared_between_addresses() {
+        let deadline = Instant::now() + Duration::from_secs(4);
+
+        // Four remaining addresses each get roughly a quarter of the budget.
+        let shared = attempt_timeout(deadline, 4).unwrap();
+        assert!(shared >= Duration::from_millis(900));
+        assert!(shared <= Duration::from_secs(1));
+
+        // The last address may use everything that is left.
+        let last = attempt_timeout(deadline, 1).unwrap();
+        assert!(last > Duration::from_secs(3));
+
+        // An expired budget yields no attempt at all.
+        assert!(attempt_timeout(Instant::now() - Duration::from_secs(1), 1).is_none());
+    }
 }

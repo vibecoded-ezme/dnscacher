@@ -1,12 +1,3 @@
-mod cache;
-mod config;
-mod control;
-mod hosts;
-mod rules;
-mod server;
-mod tls;
-mod upstream;
-
 use std::{
     io::IsTerminal,
     net::IpAddr,
@@ -17,6 +8,15 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use dnscacher::{
+    cache::{self, DnsCache},
+    config::{CacheConfig, Config},
+    control,
+    hosts::HostsStore,
+    rules::RulesStore,
+    server::{self, AppState},
+    upstream::Resolver,
+};
 use tokio::{
     sync::watch,
     task::JoinHandle,
@@ -24,13 +24,6 @@ use tokio::{
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
-
-use cache::DnsCache;
-use config::{CacheConfig, Config};
-use hosts::HostsStore;
-use rules::RulesStore;
-use server::AppState;
-use upstream::Resolver;
 
 const TEMPORARY_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
 const PERSISTENT_FLUSH_INTERVAL: Duration = Duration::from_secs(300);
@@ -40,7 +33,7 @@ const HOSTS_RELOAD_INTERVAL: Duration = Duration::from_secs(60);
 #[command(
     name = "dnscacher",
     version,
-    about = "A caching DNS forwarder with UDP, TCP, DoT and DoH server and upstreams"
+    about = "A caching DNS forwarder with UDP, TCP, DoT, DoQ and DoH server and upstreams"
 )]
 struct Cli {
     /// Path to the TOML configuration file.
@@ -139,6 +132,8 @@ async fn main() -> Result<()> {
         rules: rules.clone(),
         dnssec: config.dns.dnssec,
         deny: config.dns.deny,
+        rate_limit: server::RateLimiter::new(&config.server.rate_limit),
+        client_connections: server::ClientConnections::new(config.server.max_connections_per_ip),
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

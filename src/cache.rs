@@ -11,10 +11,15 @@
 //! not.
 
 use std::{
+    fs::OpenOptions,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use anyhow::{bail, Context, Result};
 use hickory_proto::{
@@ -362,16 +367,39 @@ fn write_disk(path: &Path, disk: &DiskCache) -> Result<()> {
     let temporary = PathBuf::from(temporary);
 
     let result = (|| -> Result<()> {
-        std::fs::write(&temporary, &bytes)
+        // create_new prevents following a symlink planted at the predictable
+        // temporary path.  The snapshot may contain cached DNS data and is
+        // private to the service account.
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+
+        let mut file = options
+            .open(&temporary)
+            .with_context(|| format!("failed to create {}", temporary.display()))?;
+        file.write_all(&bytes)
             .with_context(|| format!("failed to write {}", temporary.display()))?;
-        {
-            let file = std::fs::File::open(&temporary)
-                .with_context(|| format!("failed to reopen {}", temporary.display()))?;
-            file.sync_all()
-                .with_context(|| format!("failed to sync {}", temporary.display()))?;
-        }
+        file.sync_all()
+            .with_context(|| format!("failed to sync {}", temporary.display()))?;
+        #[cfg(unix)]
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to set permissions on {}", temporary.display()))?;
+        drop(file);
+
         std::fs::rename(&temporary, path)
             .with_context(|| format!("failed to replace {}", path.display()))?;
+
+        // Make the rename durable.  Not every platform supports opening a
+        // directory; failure to sync it is not fatal for the cache.
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(directory) = std::fs::File::open(parent) {
+                    let _ = directory.sync_all();
+                }
+            }
+        }
         Ok(())
     })();
 
@@ -390,8 +418,29 @@ fn write_disk(path: &Path, disk: &DiskCache) -> Result<()> {
 }
 
 fn read_disk(path: &Path) -> Result<DiskCache> {
-    let metadata =
-        std::fs::metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
+    let link_metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to stat {}", path.display()))?;
+    if link_metadata.file_type().is_symlink() {
+        bail!("cache snapshot {} is a symlink", path.display());
+    }
+    if !link_metadata.is_file() {
+        bail!("cache snapshot {} is not a regular file", path.display());
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // Refuse to follow a symlink swapped in after the check above.
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let file = options
+        .open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to stat {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("cache snapshot {} is not a regular file", path.display());
+    }
     if metadata.len() > MAX_SNAPSHOT_BYTES {
         bail!(
             "cache snapshot {} is too large ({} bytes)",
@@ -400,16 +449,33 @@ fn read_disk(path: &Path) -> Result<DiskCache> {
         );
     }
 
-    let bytes =
-        std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let (disk, remainder): (DiskCache, &[u8]) = postcard::take_from_bytes(&bytes)
-        .with_context(|| format!("failed to decode {}", path.display()))?;
-    if !remainder.is_empty() {
+    // Do not trust the metadata size: read at most one byte beyond the limit
+    // in case the file grows between stat and read.
+    let mut bytes = Vec::new();
+    file.take(MAX_SNAPSHOT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
         bail!(
-            "cache snapshot {} has {} trailing bytes",
+            "cache snapshot {} grew beyond the {} byte limit",
             path.display(),
-            remainder.len()
+            MAX_SNAPSHOT_BYTES
         );
+    }
+
+    let disk =
+        decode_snapshot(&bytes).with_context(|| format!("failed to decode {}", path.display()))?;
+
+    Ok(disk)
+}
+
+/// Decode and validate a snapshot from memory.  Shared by file loading and
+/// the fuzz target, so both enforce the same limits and DNS message syntax.
+fn decode_snapshot(bytes: &[u8]) -> Result<DiskCache> {
+    let (disk, remainder): (DiskCache, &[u8]) =
+        postcard::take_from_bytes(bytes).context("failed to decode cache snapshot")?;
+    if !remainder.is_empty() {
+        bail!("cache snapshot has {} trailing bytes", remainder.len());
     }
     if disk.version != CACHE_VERSION {
         bail!(
@@ -418,8 +484,20 @@ fn read_disk(path: &Path) -> Result<DiskCache> {
             CACHE_VERSION
         );
     }
-
+    if disk.entries.len() > MAX_CACHE_ENTRIES as usize {
+        bail!("cache snapshot has too many entries");
+    }
+    for entry in &disk.entries {
+        Message::from_vec(&entry.wire).context("cache snapshot contains an invalid DNS message")?;
+    }
     Ok(disk)
+}
+
+/// Decode and validate an in-memory snapshot.  This is the same parser used
+/// for files and is exposed for fuzzing.
+pub fn validate_snapshot(bytes: &[u8]) -> Result<()> {
+    decode_snapshot(bytes)?;
+    Ok(())
 }
 
 fn read_snapshot(path: &Path) -> Result<Vec<(CacheKey, CacheEntry)>> {
@@ -455,8 +533,9 @@ fn read_snapshot(path: &Path) -> Result<Vec<(CacheKey, CacheEntry)>> {
 /// a snapshot file without loading the DNS messages.  Returns the number of
 /// entries removed; a missing file counts as zero.
 pub fn purge_snapshot_file(path: &Path, domain: Option<&str>) -> Result<usize> {
-    match std::fs::metadata(path) {
-        Ok(_) => {}
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => bail!("cache snapshot {} is not a regular file", path.display()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(error) => {
             return Err(error).with_context(|| format!("failed to stat {}", path.display()));
@@ -693,6 +772,50 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         assert_eq!(purge_snapshot_file(&path, None).unwrap(), 0);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn snapshot_files_are_private_and_reject_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "dnscacher-harden-{}-{}",
+            std::process::id(),
+            SNAPSHOT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.bin");
+
+        let cache = DnsCache::new(300, 60);
+        let mut response = positive_response(120);
+        cache
+            .insert(cache_key("example.com."), &mut response)
+            .await
+            .unwrap();
+        cache.save_to(&path).await.unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let link = dir.join("link.bin");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(read_snapshot(&link).is_err());
+
+            let directory = dir.join("directory.bin");
+            std::fs::create_dir(&directory).unwrap();
+            assert!(read_snapshot(&directory).is_err());
+        }
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(validate_snapshot(&bytes).is_ok());
+
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(validate_snapshot(&trailing).is_err());
+        assert!(validate_snapshot(b"not a snapshot").is_err());
 
         std::fs::remove_dir_all(&dir).ok();
     }

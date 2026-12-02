@@ -1,10 +1,10 @@
 //! UDP/TCP DNS front-end and request processing.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, Result};
@@ -43,7 +43,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::{
     cache::{now_unix, CacheKey, DnsCache},
-    config::{DenyMode, DnssecMode, ServerConfig as ServerSettings},
+    config::{DenyMode, DnssecMode, RateLimitConfig, ServerConfig as ServerSettings},
     hosts::{Addresses, HostsStore},
     rules::{Rewrite, RulesStore},
     upstream::{ResolvedAnswer, Resolver},
@@ -56,9 +56,15 @@ const MAX_REWRITE_DEPTH: usize = 8;
 const SERVER_EDNS_PAYLOAD: u16 = 1232;
 const MAX_UDP_PAYLOAD: u16 = 4096;
 const MAX_UDP_IN_FLIGHT: usize = 1024;
+const MAX_DOQ_IN_FLIGHT: usize = 1024;
 const MAX_TCP_CONNECTIONS: usize = 1024;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DOT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const DOQ_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+const DOQ_NO_ERROR: u32 = 0;
+const DOQ_INTERNAL_ERROR: u32 = 1;
+const DOQ_PROTOCOL_ERROR: u32 = 2;
+const DOQ_EXCESSIVE_LOAD: u32 = 4;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DOH_MAX_BODY: usize = u16::MAX as usize;
 const DNS_MESSAGE_MEDIA_TYPE: &str = "application/dns-message";
@@ -70,6 +76,144 @@ pub struct AppState {
     pub rules: RulesStore,
     pub dnssec: DnssecMode,
     pub deny: DenyMode,
+    pub rate_limit: RateLimiter,
+    pub client_connections: ClientConnections,
+}
+
+/// Caps simultaneous stream-oriented connections per client IP.  A single
+/// address cannot occupy every TCP/DoT/DoH/DoQ slot.
+pub struct ClientConnections {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    limit: usize,
+}
+
+pub struct ClientConnectionGuard {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+    tracked: bool,
+}
+
+impl ClientConnections {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            counts: Arc::new(Mutex::new(HashMap::new())),
+            limit,
+        }
+    }
+
+    pub fn try_acquire(&self, ip: IpAddr) -> Option<ClientConnectionGuard> {
+        let counts = self.counts.clone();
+        if self.limit == 0 {
+            return Some(ClientConnectionGuard {
+                counts,
+                ip,
+                tracked: false,
+            });
+        }
+
+        let mut counts = counts.lock().expect("connection limiter poisoned");
+        let active = counts.entry(ip).or_insert(0);
+        if *active >= self.limit {
+            return None;
+        }
+        *active += 1;
+        Some(ClientConnectionGuard {
+            counts: self.counts.clone(),
+            ip,
+            tracked: true,
+        })
+    }
+}
+
+impl Drop for ClientConnectionGuard {
+    fn drop(&mut self) {
+        if !self.tracked {
+            return;
+        }
+        let mut counts = self.counts.lock().expect("connection limiter poisoned");
+        if let Some(active) = counts.get_mut(&self.ip) {
+            *active -= 1;
+            if *active == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+const RATE_BUCKET_IDLE: Duration = Duration::from_secs(300);
+const RATE_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+const RATE_MAX_BUCKETS: usize = 65_536;
+
+struct RateBucket {
+    tokens: f64,
+    updated: Instant,
+}
+
+struct RateState {
+    buckets: HashMap<IpAddr, RateBucket>,
+    last_cleanup: Instant,
+}
+
+/// Token-bucket limiter applied independently to every client IP.
+pub struct RateLimiter {
+    state: Mutex<RateState>,
+    qps: f64,
+    burst: f64,
+    enabled: bool,
+}
+
+impl RateLimiter {
+    pub fn new(config: &RateLimitConfig) -> Self {
+        Self {
+            state: Mutex::new(RateState {
+                buckets: HashMap::new(),
+                last_cleanup: Instant::now(),
+            }),
+            qps: f64::from(config.qps),
+            burst: f64::from(config.effective_burst()),
+            enabled: config.enabled(),
+        }
+    }
+
+    /// Consume one token for `client`.  Returns false when the client has
+    /// exceeded its sustained rate and burst allowance.
+    pub fn allow(&self, client: IpAddr) -> bool {
+        if !self.enabled {
+            return true;
+        }
+
+        let now = Instant::now();
+        let mut state = self.state.lock().expect("rate limiter poisoned");
+
+        if now.duration_since(state.last_cleanup) >= RATE_CLEANUP_INTERVAL
+            || state.buckets.len() >= RATE_MAX_BUCKETS
+        {
+            state
+                .buckets
+                .retain(|_, bucket| now.duration_since(bucket.updated) < RATE_BUCKET_IDLE);
+            state.last_cleanup = now;
+            // Still full of active clients: reset rather than grow without
+            // bound.  Limits recover within one burst.
+            if state.buckets.len() >= RATE_MAX_BUCKETS {
+                state.buckets.clear();
+            }
+        }
+
+        let bucket = state.buckets.entry(client).or_insert(RateBucket {
+            tokens: self.burst,
+            updated: now,
+        });
+        let elapsed = now.duration_since(bucket.updated).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * self.qps).min(self.burst);
+        bucket.updated = now;
+
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Bind every configured address and start serving.  Returns the tasks so the
@@ -149,6 +293,31 @@ pub async fn start(
         }
     }
 
+    if let Some(doq) = &settings.doq {
+        let config = crate::tls::load_quic_server_config(&doq.cert, &doq.key)?;
+        let mut bound_doq = false;
+        for address in doq.listen_addresses(settings) {
+            let socket_address = SocketAddr::new(*address, doq.port);
+            match quinn::Endpoint::server(config.clone(), socket_address) {
+                Ok(endpoint) => {
+                    bound_doq = true;
+                    info!(%socket_address, "listening on DNS over QUIC");
+                    handles.push(tokio::spawn(doq_loop(
+                        state.clone(),
+                        endpoint,
+                        shutdown.clone(),
+                    )));
+                }
+                Err(error) => {
+                    warn!(%socket_address, %error, "failed to bind DoQ listener");
+                }
+            }
+        }
+        if !bound_doq {
+            bail!("failed to bind any DoQ listener on port {}", doq.port);
+        }
+    }
+
     if let Some(doh) = &settings.doh {
         let acceptor = TlsAcceptor::from(crate::tls::load_server_config(
             &doh.cert,
@@ -213,6 +382,11 @@ async fn udp_loop(
                     }
                 };
 
+                if !state.rate_limit.allow(peer.ip()) {
+                    debug!(%peer, "dropping UDP query: per-client rate limit exceeded");
+                    continue;
+                }
+
                 let query = buffer[..length].to_vec();
                 let state = state.clone();
                 let socket = socket.clone();
@@ -257,9 +431,15 @@ async fn tcp_loop(
                     }
                 };
 
+                let Some(connection_guard) = state.client_connections.try_acquire(peer.ip()) else {
+                    warn!(%peer, "dropping TCP connection: per-client connection limit exceeded");
+                    continue;
+                };
+
                 let state = state.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _connection_guard = connection_guard;
                     stream.set_nodelay(true).ok();
                     handle_tcp_connection(state, stream, peer, TCP_IDLE_TIMEOUT).await;
                 });
@@ -297,10 +477,16 @@ async fn dot_loop(
                     }
                 };
 
+                let Some(connection_guard) = state.client_connections.try_acquire(peer.ip()) else {
+                    warn!(%peer, "dropping DoT connection: per-client connection limit exceeded");
+                    continue;
+                };
+
                 let state = state.clone();
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _connection_guard = connection_guard;
                     stream.set_nodelay(true).ok();
                     match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
                         Ok(Ok(stream)) => {
@@ -313,6 +499,165 @@ async fn dot_loop(
             }
         }
     }
+}
+
+async fn doq_loop(
+    state: Arc<AppState>,
+    endpoint: quinn::Endpoint,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let connections = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
+    let in_flight = Arc::new(Semaphore::new(MAX_DOQ_IN_FLIGHT));
+
+    loop {
+        tokio::select! {
+            _ = shutdown_requested(&mut shutdown) => break,
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else {
+                    break;
+                };
+                let peer = incoming.remote_address();
+
+                let permit = match connections.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        warn!(%peer, "dropping DoQ connection: too many connections");
+                        continue;
+                    }
+                };
+
+                let Some(connection_guard) = state.client_connections.try_acquire(peer.ip()) else {
+                    warn!(%peer, "dropping DoQ connection: per-client connection limit exceeded");
+                    continue;
+                };
+
+                let state = state.clone();
+                let in_flight = in_flight.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _connection_guard = connection_guard;
+                    match timeout(TLS_HANDSHAKE_TIMEOUT, incoming).await {
+                        Ok(Ok(connection)) => {
+                            if !is_doq_connection(&connection) {
+                                debug!(%peer, "DoQ handshake did not negotiate the doq ALPN");
+                                connection.close(
+                                    quinn::VarInt::from_u32(DOQ_PROTOCOL_ERROR),
+                                    b"doq ALPN required",
+                                );
+                                return;
+                            }
+                            handle_doq_connection(state, connection, peer, in_flight).await;
+                        }
+                        Ok(Err(error)) => debug!(%peer, %error, "DoQ handshake failed"),
+                        Err(_) => debug!(%peer, "DoQ handshake timed out"),
+                    }
+                });
+            }
+        }
+    }
+
+    endpoint.close(quinn::VarInt::from_u32(DOQ_NO_ERROR), b"shutdown");
+}
+
+fn is_doq_connection(connection: &quinn::Connection) -> bool {
+    connection
+        .handshake_data()
+        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|data| data.protocol)
+        .map(|protocol| protocol == b"doq")
+        .unwrap_or(false)
+}
+
+async fn handle_doq_connection(
+    state: Arc<AppState>,
+    connection: quinn::Connection,
+    peer: SocketAddr,
+    in_flight: Arc<Semaphore>,
+) {
+    trace!(%peer, "DoQ connection opened");
+
+    loop {
+        match connection.accept_bi().await {
+            Ok((mut send, recv)) => {
+                let permit = match in_flight.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        debug!(%peer, "rejecting DoQ stream: too many in-flight queries");
+                        let _ = send.reset(quinn::VarInt::from_u32(DOQ_EXCESSIVE_LOAD));
+                        continue;
+                    }
+                };
+
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    handle_doq_stream(state, send, recv, peer).await;
+                });
+            }
+            Err(error) => {
+                debug!(%peer, %error, "DoQ connection closed");
+                break;
+            }
+        }
+    }
+
+    trace!(%peer, "DoQ connection closed");
+}
+
+async fn handle_doq_stream(
+    state: Arc<AppState>,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    peer: SocketAddr,
+) {
+    let frame = match timeout(DOQ_STREAM_TIMEOUT, read_tcp_message(&mut recv)).await {
+        Ok(Ok(Some(frame))) => frame,
+        Ok(Ok(None)) => {
+            let _ = send.reset(quinn::VarInt::from_u32(DOQ_PROTOCOL_ERROR));
+            return;
+        }
+        Ok(Err(error)) => {
+            debug!(%peer, %error, "failed to read DoQ query");
+            let _ = send.reset(quinn::VarInt::from_u32(DOQ_PROTOCOL_ERROR));
+            return;
+        }
+        Err(_) => {
+            debug!(%peer, "DoQ stream timed out");
+            let _ = send.reset(quinn::VarInt::from_u32(DOQ_PROTOCOL_ERROR));
+            return;
+        }
+    };
+
+    if !state.rate_limit.allow(peer.ip()) {
+        debug!(%peer, "rate limit exceeded; refusing DoQ query");
+        match refused_response(&frame) {
+            Some(refusal) => {
+                if write_tcp_message(&mut send, &refusal).await.is_ok() {
+                    let _ = send.finish();
+                }
+            }
+            None => {
+                let _ = send.reset(quinn::VarInt::from_u32(DOQ_EXCESSIVE_LOAD));
+            }
+        }
+        return;
+    }
+
+    let Some(response) = handle(&state, &frame, peer, false).await else {
+        let _ = send.reset(quinn::VarInt::from_u32(DOQ_PROTOCOL_ERROR));
+        return;
+    };
+    if response.len() > usize::from(u16::MAX) {
+        warn!(%peer, "response too large for DoQ");
+        let _ = send.reset(quinn::VarInt::from_u32(DOQ_INTERNAL_ERROR));
+        return;
+    }
+
+    if let Err(error) = write_tcp_message(&mut send, &response).await {
+        debug!(%peer, %error, "failed to write DoQ response");
+        return;
+    }
+    let _ = send.finish();
 }
 
 async fn doh_loop(
@@ -345,11 +690,17 @@ async fn doh_loop(
                     }
                 };
 
+                let Some(connection_guard) = state.client_connections.try_acquire(peer.ip()) else {
+                    warn!(%peer, "dropping DoH connection: per-client connection limit exceeded");
+                    continue;
+                };
+
                 let state = state.clone();
                 let acceptor = acceptor.clone();
                 let path = path.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _connection_guard = connection_guard;
                     stream.set_nodelay(true).ok();
                     let stream = match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
                         Ok(Ok(stream)) => stream,
@@ -394,6 +745,11 @@ async fn doh_request(
 ) -> Response<Full<Bytes>> {
     if request.uri().path() != path {
         return http_text(StatusCode::NOT_FOUND, "not found");
+    }
+
+    if !state.rate_limit.allow(peer.ip()) {
+        debug!(%peer, "rate limit exceeded; refusing DoH request");
+        return http_text(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
     }
 
     let wire = match *request.method() {
@@ -504,6 +860,12 @@ fn decode_dns_parameter(value: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
+/// Decode the `dns=` value of a DoH GET request (percent decoding followed by
+/// unpadded base64url).  Exposed for fuzzing.
+pub fn decode_doh_get_query(value: &str) -> Option<Vec<u8>> {
+    decode_dns_parameter(&percent_decode(value))
+}
+
 async fn handle_tcp_connection<S>(
     state: Arc<AppState>,
     mut stream: S,
@@ -527,6 +889,16 @@ async fn handle_tcp_connection<S>(
                 break;
             }
         };
+
+        if !state.rate_limit.allow(peer.ip()) {
+            debug!(%peer, "rate limit exceeded; refusing TCP query");
+            if let Some(refusal) = refused_response(&frame) {
+                if write_tcp_message(&mut stream, &refusal).await.is_err() {
+                    break;
+                }
+            }
+            continue;
+        }
 
         let Some(response) = handle(&state, &frame, peer, false).await else {
             break;
@@ -710,20 +1082,10 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
                 mut response,
                 upstream,
             } = answer;
-
-            if state.dnssec == DnssecMode::Enforce
-                && !request.metadata.checking_disabled
-                && !response.metadata.authentic_data
-            {
-                warn!(
-                    %peer,
-                    name = %query_name,
-                    ?query_type,
-                    upstream_table = %upstream.table,
-                    "DNSSEC enforcement failed: upstream did not validate the answer"
-                );
-                return error_response(request, ResponseCode::ServFail);
-            }
+            let upstream_table = upstream
+                .as_ref()
+                .map(|upstream| upstream.table.as_str())
+                .unwrap_or("dnssec");
 
             if apply_null_answer_policy(request, &mut response, state.deny) {
                 debug!(
@@ -731,7 +1093,7 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
                     name = %query_name,
                     ?query_type,
                     deny = ?state.deny,
-                    upstream_table = %upstream.table,
+                    upstream_table,
                     "rewrote null upstream answer using deny policy"
                 );
             }
@@ -741,8 +1103,8 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
                 %peer,
                 name = %query_name,
                 ?query_type,
-                upstream_table = %upstream.table,
-                transport = ?upstream.transport,
+                upstream_table,
+                transport = ?upstream.as_ref().map(|upstream| &upstream.transport),
                 rcode = ?response.metadata.response_code,
                 ttl = ttl.unwrap_or(0),
                 cached = ttl.is_some(),
@@ -885,19 +1247,10 @@ async fn rewritten_response(
             mut response,
             upstream,
         }) => {
-            if state.dnssec == DnssecMode::Enforce
-                && !request.metadata.checking_disabled
-                && !response.metadata.authentic_data
-            {
-                warn!(
-                    %peer,
-                    name = %request.queries[0].name,
-                    target = %current,
-                    upstream_table = %upstream.table,
-                    "DNSSEC enforcement failed for rewrite target"
-                );
-                return error_response(request, ResponseCode::ServFail);
-            }
+            let upstream_table = upstream
+                .as_ref()
+                .map(|upstream| upstream.table.as_str())
+                .unwrap_or("dnssec");
 
             let mut answers = Vec::with_capacity(chain.len() + response.answers.len());
             for (from, to) in &chain {
@@ -929,8 +1282,8 @@ async fn rewritten_response(
                 ?query_type,
                 target = %current,
                 hops = chain.len(),
-                upstream_table = %upstream.table,
-                transport = ?upstream.transport,
+                upstream_table,
+                transport = ?upstream.as_ref().map(|upstream| &upstream.transport),
                 rcode = ?response.metadata.response_code,
                 ttl = ttl.unwrap_or(0),
                 cached = ttl.is_some(),
@@ -1062,6 +1415,13 @@ fn form_error(wire: &[u8]) -> Option<Vec<u8>> {
     }
     let id = u16::from_be_bytes([wire[0], wire[1]]);
     Message::error_msg(id, OpCode::Query, ResponseCode::FormErr)
+        .to_vec()
+        .ok()
+}
+
+fn refused_response(wire: &[u8]) -> Option<Vec<u8>> {
+    let request = Message::from_vec(wire).ok()?;
+    error_response(&request, ResponseCode::Refused)
         .to_vec()
         .ok()
 }
@@ -1507,5 +1867,64 @@ mod tests {
 
         let uri: hyper::Uri = "/dns-query".parse().unwrap();
         assert!(query_parameter(&uri, "dns").is_none());
+    }
+
+    #[test]
+    fn rate_limiter_is_disabled_by_default() {
+        let limiter = RateLimiter::new(&crate::config::RateLimitConfig::default());
+        let client: IpAddr = "192.0.2.1".parse().unwrap();
+        for _ in 0..10_000 {
+            assert!(limiter.allow(client));
+        }
+    }
+
+    #[test]
+    fn rate_limiter_enforces_burst_and_separates_clients() {
+        let limiter = RateLimiter::new(&crate::config::RateLimitConfig {
+            qps: 1_000,
+            burst: 2,
+        });
+        let first: IpAddr = "192.0.2.1".parse().unwrap();
+        let second: IpAddr = "192.0.2.2".parse().unwrap();
+
+        assert!(limiter.allow(first));
+        assert!(limiter.allow(first));
+        assert!(!limiter.allow(first));
+
+        // A different client has its own bucket.
+        assert!(limiter.allow(second));
+        assert!(limiter.allow(second));
+        assert!(!limiter.allow(second));
+
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(limiter.allow(first));
+    }
+
+    #[test]
+    fn connection_limiter_caps_each_client_and_releases_slots() {
+        let limiter = ClientConnections::new(2);
+        let first: IpAddr = "192.0.2.1".parse().unwrap();
+        let second: IpAddr = "192.0.2.2".parse().unwrap();
+
+        let one = limiter.try_acquire(first).unwrap();
+        let two = limiter.try_acquire(first).unwrap();
+        assert!(limiter.try_acquire(first).is_none());
+
+        // Another client is unaffected.
+        let other = limiter.try_acquire(second).unwrap();
+
+        drop(one);
+        assert!(limiter.try_acquire(first).is_some());
+        drop(two);
+        drop(other);
+    }
+
+    #[test]
+    fn connection_limiter_can_be_disabled() {
+        let limiter = ClientConnections::new(0);
+        let client: IpAddr = "192.0.2.1".parse().unwrap();
+        for _ in 0..10_000 {
+            assert!(limiter.try_acquire(client).is_some());
+        }
     }
 }

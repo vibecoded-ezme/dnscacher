@@ -3,7 +3,7 @@
 //! The configuration format is described by `example-config.toml`.  Upstreams
 //! live below `[dns]` as numbered tables (`[dns.1]`, `[dns.2]`, ...).  Every
 //! upstream table may contain one or more transports: plain IPv4/IPv6, DNS
-//! over HTTPS and DNS over TLS.
+//! over HTTPS, DNS over TLS and DNS over QUIC.
 
 use std::{
     collections::BTreeMap,
@@ -19,11 +19,14 @@ use url::Url;
 
 const DEFAULT_DNS_PORT: u16 = 53;
 const DEFAULT_DOT_PORT: u16 = 853;
+const DEFAULT_DOQ_PORT: u16 = 853;
 const DEFAULT_DOH_PORT: u16 = 443;
 const DEFAULT_TIMEOUT_SECS: u64 = 5;
+const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
 
 /// Transport preference applied to every table unless it sets `order`.
-pub const DEFAULT_TRANSPORT_ORDER: [TransportKind; 4] = [
+pub const DEFAULT_TRANSPORT_ORDER: [TransportKind; 5] = [
+    TransportKind::Doq,
     TransportKind::Dot,
     TransportKind::Doh,
     TransportKind::Ipv6,
@@ -41,10 +44,15 @@ pub struct Config {
 }
 
 impl Config {
+    /// Parse a configuration document.  Exposed for fuzzing.
+    pub fn parse(text: &str) -> Result<Self> {
+        toml::from_str(text).context("failed to parse configuration")
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
-        let config: Config = toml::from_str(&text)
+        let config = Self::parse(&text)
             .with_context(|| format!("failed to parse config file {}", path.display()))?;
         config.validate()?;
         Ok(config)
@@ -63,6 +71,12 @@ impl Config {
         if self.dns.timeout == 0 || self.dns.timeout > 60 {
             bail!("[dns] timeout must be between 1 and 60 seconds");
         }
+        if self.server.rate_limit.qps > 0 && self.server.rate_limit.effective_burst() == 0 {
+            bail!("[server.rate_limit] burst must be at least 1 when qps is set");
+        }
+        if self.server.rate_limit.qps == 0 && self.server.rate_limit.burst > 0 {
+            bail!("[server.rate_limit] burst requires a non-zero qps");
+        }
         if let DenyMode::Ip {
             ipv4: None,
             ipv6: None,
@@ -73,6 +87,11 @@ impl Config {
 
         if let Some(dot) = &self.server.dot {
             validate_tls_listener("dot", dot.port, &dot.cert, &dot.key)?;
+        }
+        if let Some(doq) = &self.server.doq {
+            validate_tls_listener("doq", doq.port, &doq.cert, &doq.key)?;
+            crate::tls::load_quic_server_config(&doq.cert, &doq.key)
+                .context("invalid [server.doq] QUIC configuration")?;
         }
         if let Some(doh) = &self.server.doh {
             if !doh.path.starts_with('/') {
@@ -97,14 +116,26 @@ impl Config {
         let upstreams = self.dns.build_upstreams().unwrap_or_default();
         let mut out = String::new();
         out.push_str(&format!(
-            "server: {:?}:{} control={:?}\n",
-            self.server.address, self.server.port, self.server.control
+            "server: {:?}:{} control={:?} rate_limit={}qps/{}burst max_connections_per_ip={}\n",
+            self.server.address,
+            self.server.port,
+            self.server.control,
+            self.server.rate_limit.qps,
+            self.server.rate_limit.effective_burst(),
+            self.server.max_connections_per_ip
         ));
         if let Some(dot) = &self.server.dot {
             out.push_str(&format!(
                 "dot: {:?}:{}\n",
                 dot.listen_addresses(&self.server),
                 dot.port
+            ));
+        }
+        if let Some(doq) = &self.server.doq {
+            out.push_str(&format!(
+                "doq: {:?}:{}\n",
+                doq.listen_addresses(&self.server),
+                doq.port
             ));
         }
         if let Some(doh) = &self.server.doh {
@@ -186,8 +217,15 @@ pub struct ServerConfig {
     pub port: u16,
     /// Unix socket used by `--purge-cache` / `--purge-cache-all`.
     pub control: Option<PathBuf>,
+    /// Per-client query rate limiting.
+    pub rate_limit: RateLimitConfig,
+    /// Maximum simultaneous TCP/DoT/DoH/DoQ connections per client IP.
+    /// Zero disables the per-IP limit.
+    pub max_connections_per_ip: usize,
     /// Optional DNS-over-TLS listener (RFC 7858).
     pub dot: Option<DotConfig>,
+    /// Optional DNS-over-QUIC listener (RFC 9250).
+    pub doq: Option<DoqConfig>,
     /// Optional DNS-over-HTTPS listener (RFC 8484).
     pub doh: Option<DohConfig>,
 }
@@ -201,8 +239,36 @@ impl Default for ServerConfig {
             ],
             port: 53,
             control: None,
+            rate_limit: RateLimitConfig::default(),
+            max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
             dot: None,
+            doq: None,
             doh: None,
+        }
+    }
+}
+
+/// `[server.rate_limit]` — token bucket applied to each client IP.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RateLimitConfig {
+    /// Sustained queries per second allowed per client IP.  Zero disables
+    /// rate limiting.
+    pub qps: u32,
+    /// Maximum burst size.  Zero means "same as `qps`".
+    pub burst: u32,
+}
+
+impl RateLimitConfig {
+    pub fn enabled(&self) -> bool {
+        self.qps > 0
+    }
+
+    pub fn effective_burst(&self) -> u32 {
+        if self.burst == 0 {
+            self.qps
+        } else {
+            self.burst
         }
     }
 }
@@ -232,6 +298,40 @@ impl Default for DotConfig {
 }
 
 impl DotConfig {
+    pub fn listen_addresses<'a>(&'a self, server: &'a ServerConfig) -> &'a [IpAddr] {
+        if self.address.is_empty() {
+            &server.address
+        } else {
+            &self.address
+        }
+    }
+}
+
+/// `[server.doq]` — DNS over QUIC.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DoqConfig {
+    /// Addresses to listen on; defaults to `[server] address`.
+    pub address: Vec<IpAddr>,
+    pub port: u16,
+    /// PEM certificate chain, leaf certificate first.
+    pub cert: PathBuf,
+    /// PEM private key (PKCS#8, PKCS#1 or SEC1).
+    pub key: PathBuf,
+}
+
+impl Default for DoqConfig {
+    fn default() -> Self {
+        Self {
+            address: Vec::new(),
+            port: DEFAULT_DOQ_PORT,
+            cert: PathBuf::new(),
+            key: PathBuf::new(),
+        }
+    }
+}
+
+impl DoqConfig {
     pub fn listen_addresses<'a>(&'a self, server: &'a ServerConfig) -> &'a [IpAddr] {
         if self.address.is_empty() {
             &server.address
@@ -381,12 +481,20 @@ impl DnsConfig {
                 }
                 endpoints.dot = Some((host, port));
             }
+            if let Some(spec) = &upstream.doq {
+                let (host, port) = spec.parts(upstream.port, DEFAULT_DOQ_PORT);
+                let host = normalize_dot_host(&host);
+                if host.is_empty() {
+                    bail!("[dns.{name}] doq host is empty");
+                }
+                endpoints.doq = Some((host, port));
+            }
             if let Some(spec) = &upstream.doh {
                 endpoints.doh = Some(spec.url_with_port(upstream.port)?);
             }
 
             if endpoints.is_empty() {
-                bail!("[dns.{name}] has no ipv4, ipv6, dot or doh endpoint");
+                bail!("[dns.{name}] has no ipv4, ipv6, dot, doq or doh endpoint");
             }
 
             let order = transport_order(upstream.order.as_deref(), name)?;
@@ -435,6 +543,19 @@ impl DnsConfig {
                             });
                         }
                     }
+                    TransportKind::Doq => {
+                        if let Some((host, port)) = &endpoints.doq {
+                            result.push(Upstream {
+                                transport: Transport::Doq {
+                                    host: host.clone(),
+                                    port: *port,
+                                    hints: hints.clone(),
+                                },
+                                domains: domains.clone(),
+                                table: name.clone(),
+                            });
+                        }
+                    }
                     TransportKind::Doh => {
                         if let Some(url) = &endpoints.doh {
                             result.push(Upstream {
@@ -462,12 +583,17 @@ struct TableEndpoints {
     ipv6: Vec<IpAddr>,
     ipv6_port: u16,
     dot: Option<(String, u16)>,
+    doq: Option<(String, u16)>,
     doh: Option<Url>,
 }
 
 impl TableEndpoints {
     fn is_empty(&self) -> bool {
-        self.ipv4.is_empty() && self.ipv6.is_empty() && self.dot.is_none() && self.doh.is_none()
+        self.ipv4.is_empty()
+            && self.ipv6.is_empty()
+            && self.dot.is_none()
+            && self.doq.is_none()
+            && self.doh.is_none()
     }
 }
 
@@ -497,7 +623,7 @@ fn transport_order(order: Option<&[TransportKind]>, name: &str) -> Result<Vec<Tr
     Ok(resolved)
 }
 
-/// Addresses a DoT/DoH hostname should be resolved to, taken from the plain
+/// Addresses a DoT/DoQ/DoH hostname should be resolved to, taken from the plain
 /// IPv4/IPv6 endpoints of the same table.
 fn endpoint_hints(endpoints: &TableEndpoints, order: &[TransportKind]) -> Vec<IpAddr> {
     let mut hints = Vec::new();
@@ -605,8 +731,10 @@ pub struct UpstreamConfig {
     #[serde(default)]
     pub dot: Option<DotSpec>,
     #[serde(default)]
+    pub doq: Option<DotSpec>,
+    #[serde(default)]
     pub doh: Option<DohSpec>,
-    /// Transport preference for this table, e.g. `[ "dot", "doh", "ipv6", "ipv4" ]`.
+    /// Transport preference for this table, e.g. `[ "doq", "dot", "doh", "ipv6", "ipv4" ]`.
     /// Transports that are configured but not listed are appended afterwards.
     #[serde(default)]
     pub order: Option<Vec<TransportKind>>,
@@ -625,6 +753,7 @@ pub enum TransportKind {
     Ipv4,
     Ipv6,
     Dot,
+    Doq,
     Doh,
 }
 
@@ -634,6 +763,7 @@ impl std::fmt::Display for TransportKind {
             TransportKind::Ipv4 => "ipv4",
             TransportKind::Ipv6 => "ipv6",
             TransportKind::Dot => "dot",
+            TransportKind::Doq => "doq",
             TransportKind::Doh => "doh",
         };
         f.write_str(name)
@@ -667,7 +797,8 @@ impl IpSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum DotSpec {
-    /// `dot = "dns.example.com"` or `dot = "dns.example.com:853"`.
+    /// `dot = "dns.example.com"` / `doq = "dns.example.com"`, optionally with
+    /// an explicit port.
     Host(String),
     Detailed {
         #[serde(alias = "name", alias = "address")]
@@ -772,6 +903,12 @@ pub enum Transport {
         port: u16,
         hints: Vec<IpAddr>,
     },
+    /// DNS over QUIC (RFC 9250).  `hints` follow the same rules as DoT.
+    Doq {
+        host: String,
+        port: u16,
+        hints: Vec<IpAddr>,
+    },
     /// DNS over HTTPS (RFC 8484), POST with `application/dns-message`.
     Doh { url: Url, hints: Vec<IpAddr> },
 }
@@ -782,6 +919,12 @@ impl std::fmt::Debug for Transport {
             Transport::Udp { address } => f.debug_struct("Udp").field("address", address).finish(),
             Transport::Dot { host, port, hints } => f
                 .debug_struct("Dot")
+                .field("host", host)
+                .field("port", port)
+                .field("hints", hints)
+                .finish(),
+            Transport::Doq { host, port, hints } => f
+                .debug_struct("Doq")
                 .field("host", host)
                 .field("port", port)
                 .field("hints", hints)
@@ -896,6 +1039,7 @@ mod tests {
                 Transport::Udp { address } if address.is_ipv4() => format!("ipv4:{address}"),
                 Transport::Udp { address } => format!("ipv6:{address}"),
                 Transport::Dot { host, port, .. } => format!("dot:{host}:{port}"),
+                Transport::Doq { host, port, .. } => format!("doq:{host}:{port}"),
                 Transport::Doh { url, .. } => format!("doh:{url}"),
             })
             .collect()
@@ -983,6 +1127,33 @@ doh = "https://cloudflare-dns.com/dns-query"
                 "2606:4700:4700::1111".parse::<IpAddr>().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn parses_doq_upstreams() {
+        let upstreams = parse(
+            r#"
+["2"]
+order = [ "doq" ]
+ipv4 = [ "1.1.1.1" ]
+doq = "cloudflare-dns.com"
+"#,
+        )
+        .build_upstreams()
+        .unwrap();
+
+        assert_eq!(
+            describe(&upstreams),
+            vec![
+                "doq:cloudflare-dns.com:853".to_string(),
+                "ipv4:1.1.1.1:53".to_string(),
+            ]
+        );
+        let Transport::Doq { port, hints, .. } = &upstreams[0].transport else {
+            panic!("first endpoint should be DoQ");
+        };
+        assert_eq!(*port, DEFAULT_DOQ_PORT);
+        assert_eq!(hints, &vec!["1.1.1.1".parse::<IpAddr>().unwrap()]);
     }
 
     #[test]
@@ -1077,6 +1248,10 @@ port = 5353
 cert = "/tmp/cert.pem"
 key = "/tmp/key.pem"
 
+[doq]
+cert = "/tmp/cert.pem"
+key = "/tmp/key.pem"
+
 [doh]
 cert = "/tmp/cert.pem"
 key = "/tmp/key.pem"
@@ -1087,6 +1262,14 @@ key = "/tmp/key.pem"
         let dot = server.dot.as_ref().unwrap();
         assert_eq!(dot.port, DEFAULT_DOT_PORT);
         assert_eq!(dot.listen_addresses(&server), &server.address);
+
+        let doq = server.doq.as_ref().unwrap();
+        assert_eq!(doq.port, DEFAULT_DOQ_PORT);
+        assert_eq!(doq.listen_addresses(&server), &server.address);
+        assert_eq!(
+            server.max_connections_per_ip,
+            DEFAULT_MAX_CONNECTIONS_PER_IP
+        );
 
         let doh = server.doh.as_ref().unwrap();
         assert_eq!(doh.port, DEFAULT_DOH_PORT);
@@ -1178,5 +1361,47 @@ ipv4 = [ "1.1.1.1" ]
             error.contains("invalid [server.doh] TLS configuration"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn validates_rate_limit_settings() {
+        let config: Config = toml::from_str(
+            r#"
+[server.rate_limit]
+qps = 10
+
+[dns.1]
+ipv4 = [ "1.1.1.1" ]
+"#,
+        )
+        .unwrap();
+        assert!(config.validate().is_ok());
+        assert_eq!(config.server.rate_limit.effective_burst(), 10);
+
+        let config: Config = toml::from_str(
+            r#"
+[server.rate_limit]
+qps = 10
+burst = 25
+
+[dns.1]
+ipv4 = [ "1.1.1.1" ]
+"#,
+        )
+        .unwrap();
+        assert!(config.validate().is_ok());
+        assert_eq!(config.server.rate_limit.effective_burst(), 25);
+
+        let config: Config = toml::from_str(
+            r#"
+[server.rate_limit]
+burst = 25
+
+[dns.1]
+ipv4 = [ "1.1.1.1" ]
+"#,
+        )
+        .unwrap();
+        assert!(config.validate().is_err());
     }
 }

@@ -36,6 +36,15 @@ pub struct Hosts {
 }
 
 impl Hosts {
+    /// Parse a hosts/deny file from memory.  Exposed for fuzzing and tests.
+    pub fn parse_text(text: &str) -> Self {
+        let mut hosts = Hosts::default();
+        for line in text.lines() {
+            hosts.parse_line(line);
+        }
+        hosts
+    }
+
     pub fn load(paths: &[PathBuf]) -> Self {
         let mut hosts = Hosts::default();
 
