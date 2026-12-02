@@ -14,9 +14,27 @@ port = 53
 # running server's in-memory cache.
 # control = "/run/dnscacher/control.sock"
 
-# Optional DNS over TLS (RFC 7858) and DNS over HTTPS (RFC 8484) listeners.
-# They share the cache, hosts files and rewrites with the plain server.  Point
-# `--check` at the config after setting these up; it validates the key pair.
+# Maximum simultaneous TCP/DoT/DoH/DoQ connections from one client IP.
+# 0 disables the per-IP cap.
+max_connections_per_ip = 64
+
+# Optional per-client-IP token bucket.  qps = 0 disables rate limiting and
+# burst defaults to qps.  Over-limit UDP queries are dropped, TCP/DoT/DoQ
+# queries get REFUSED, and DoH requests get HTTP 429.
+[server.rate_limit]
+qps = 20
+burst = 40
+
+# Optional DNS over TLS (RFC 7858), DNS over QUIC (RFC 9250) and DNS over
+# HTTPS (RFC 8484) listeners.  They share the cache, hosts files and rewrites
+# with the plain server.  Point `--check` at the config after setting these up;
+# it validates the key pair.
+#
+# [server.doq]
+# port = 853
+# cert = "/etc/dnscacher/tls/cert.pem"
+# key = "/etc/dnscacher/tls/key.pem"
+#
 # [server.dot]
 # port = 853
 # cert = "/etc/dnscacher/tls/cert.pem"
@@ -30,7 +48,7 @@ port = 53
 
 [dns]
 priority = "order" # order, round-robin, random, all
-dnssec = "allow"   # off, allow, enforce
+dnssec = "allow"   # off, allow, enforce (enforce validates the chain locally)
 hosts = [ '/etc/hosts', '/etc/hosts.deny' ]
 # AdGuard-style `$dnsrewrite` rules for redirecting or overriding names.
 # rules = [ '/etc/dnscacher.rules' ]
@@ -42,14 +60,21 @@ deny = "nx"        # nx/nxdomain, zero, loopback/loop, ip, or { ip = { ... } }
 ipv4 = [ "95.217.77.181" ]
 domains = [ "nintendowifi.net" ]
 
-# Every table can hold several transports, tried as DoT, DoH, IPv6, IPv4 by
-# default.  DoT/DoH hostnames are resolved to the ipv4/ipv6 addresses of the
-# same table first, then via the system resolver.  The defaults are port 53 for
-# plain DNS, 853 for DoT and 443 for DoH; use an inline table or a nested
-# [dns.N.ipv4] table when a non-default port is needed.
+# Every table can hold several transports, tried as DoQ, DoT, DoH, IPv6, IPv4
+# by default.  DoT/DoQ/DoH hostnames are resolved to the ipv4/ipv6 addresses of
+# the same table first, then via the system resolver.  The defaults are port 53
+# for plain DNS, 853 for DoT and DoQ, and 443 for DoH; use an inline table or a
+# nested [dns.N.ipv4] table when a non-default port is needed.
+# order = [ "doq", "dot", "doh", "ipv6", "ipv4" ] # default
+
 [dns.2]
-# order = [ "dot", "doh", "ipv6", "ipv4" ] # default
 ipv4 = [ "1.1.1.1", "1.0.0.1" ]
 ipv6 = [ "2606:4700:4700::1111", "2606:4700:4700::1001" ]
 dot = "cloudflare-dns.com"
 doh = "https://cloudflare-dns.com/dns-query"
+
+# DoQ is only used when the server supports it.  Keep its plain address in the
+# same table as a connection hint; AdGuard is one public example.
+# [dns.3]
+# ipv4 = [ "94.140.14.14" ]
+# doq = "dns.adguard-dns.com"

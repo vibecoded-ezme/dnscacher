@@ -1,17 +1,17 @@
 # dnscacher
 
-A small caching DNS forwarder written in Rust.  It serves ordinary DNS over UDP
-and TCP as well as DNS over TLS (DoT) and DNS over HTTPS (DoH), forwards cache
-misses to plain DNS, DoT or DoH upstreams, and persists its cache across
-restarts.
+A powerful caching DNS forwarder written in Rust.  It serves ordinary DNS over UDP
+and TCP as well as DNS over TLS (DoT), DNS over QUIC (DoQ) and DNS over HTTPS
+(DoH), forwards cache misses to plain DNS, DoT, DoQ or DoH upstreams, and
+persists its cache across restarts.
 
 ## Features
 
 - UDP and TCP server on any number of IPv4/IPv6 addresses.
-- Optional DoT (RFC 7858) and DoH (RFC 8484) listeners that share the cache,
-  hosts files, rewrite rules and upstream selection.
-- Plain DNS upstreams (UDP with automatic TCP retry on truncation), DoT via
-  rustls, and DoH (RFC 8484 POST), with per-table transport ordering.
+- Optional DoT (RFC 7858), DoQ (RFC 9250) and DoH (RFC 8484) listeners that
+  share the cache, hosts files, rewrite rules and upstream selection.
+- Plain DNS upstreams (UDP with automatic TCP retry on truncation), DoT and DoQ
+  via rustls/QUIC, and DoH (RFC 8484 POST), with per-table transport ordering.
 - Per-domain upstream routing, including subdomains.
 - Fixed-lifetime positive and negative caching with TTL adjustment on every hit.
 - Persistent cache snapshots and live purging by domain or in full.
@@ -19,7 +19,11 @@ restarts.
   rewriting of upstream `0.0.0.0`/`::` answers.
 - AdGuard-style `$dnsrewrite` rules for CNAME redirects, address overrides and
   response-code overrides.
-- DNSSEC modes: `off`, `allow`, and strict `enforce`.
+- DNSSEC modes: `off`, `allow`, and `enforce`.  `enforce` validates the
+  answer locally from the built-in root trust anchors and returns SERVFAIL for
+  bogus signatures; unsigned zones are still accepted.
+- Per-client-IP token-bucket rate limiting, with separate handling for UDP,
+  TCP/DoT/DoQ and DoH.
 - EDNS(0) with a 1232-byte upstream payload and UDP truncation for plain clients.
 - Query/response matching to reject spoofed or mismatched upstream answers.
 - systemd, OpenRC, dinit, runit and s6 service definitions, plus packages for
@@ -47,8 +51,8 @@ Copy `example-config.toml` to `/etc/dnscacher.toml` for a system-wide setup.
 
 | Document | Contents |
 |----------|----------|
-| [doc/build.md](doc/build.md) | building, static musl, checks, CLI options, cache purging |
-| [doc/dot-doh.md](doc/dot-doh.md) | DoT/DoH listeners, TLS certificates, client examples |
+| [doc/build.md](doc/build.md) | building, static musl, checks, fuzzing, CLI options, cache purging |
+| [doc/dot-doh.md](doc/dot-doh.md) | DoT/DoQ/DoH listeners, TLS certificates, client examples |
 | [doc/distros.md](doc/distros.md) | systemd, OpenRC, dinit, runit and s6 services; distro packages |
 | [example-config.toml](example-config.toml) | complete annotated configuration |
 
@@ -69,9 +73,16 @@ temporary = '/tmp/dnscacher.cache'
 address = [ "127.0.0.1", "::1" ]
 port = 53
 control = "/run/dnscacher/control.sock" # optional; enables live cache purging
+max_connections_per_ip = 64            # simultaneous TCP/DoT/DoH/DoQ; 0 disables
 
-# Optional DoT and DoH listeners are configured as [server.dot] and
-# [server.doh]; see doc/dot-doh.md.
+# Optional per-client-IP rate limit.  qps = 0 (the default) disables it;
+# burst defaults to qps.
+[server.rate_limit]
+qps = 20
+burst = 40
+
+# Optional DoT, DoQ and DoH listeners are configured as [server.dot],
+# [server.doq] and [server.doh]; see doc/dot-doh.md.
 
 [dns]
 priority = "order" # order, round-robin, random, all
@@ -85,9 +96,25 @@ timeout = 5        # optional, seconds per upstream attempt
 - `persistent` is loaded at startup, written every five minutes and on clean
   shutdown.  `temporary` is written every 15 seconds and removed on clean
   shutdown; it exists so a crash does not throw the cache away.  Both are
-  postcard-encoded snapshots and may be omitted.
+  postcard-encoded snapshots and may be omitted.  Snapshots are written atomically
+  through a `0600` temporary file, refuse symlinks on read, and are bounded in
+  size before decoding.
 - `control` is a Unix socket (created with mode `0600`) that accepts purge
   commands from the same binary.  See [Purging the cache](doc/build.md#purging-the-cache).
+- `[server.rate_limit]` is a token bucket keyed by client IP.  `qps` is the
+  sustained query rate and `burst` the maximum short-term burst.  When a client
+  exceeds it, UDP queries are dropped, TCP/DoT/DoQ queries receive REFUSED and
+  DoH requests receive HTTP 429.  Set `qps = 0` to disable limiting.
+- `max_connections_per_ip` caps simultaneous TCP, DoT, DoH and DoQ connections
+  from one address (default 64).  Set it to 0 to disable the cap.  This keeps a
+  single client from occupying every connection slot.
+- `dnssec = "enforce"` sets DO and CD on upstream queries and validates the
+  chain of trust locally against the ICANN root anchors compiled into
+  `hickory-proto`.  Secure answers get the AD bit; insecure (unsigned) zones
+  are accepted with AD clear; bogus answers are rejected with SERVFAIL.  A
+  client that sets CD is trusted to validate by itself and bypasses local
+  checking.  `allow` only requests DNSSEC records when the client sets DO, and
+  `off` strips them.
 - `cache.ttl` and `cache.nx` are fixed lifetimes: a positive answer is cached
   for `ttl` seconds and a negative one for `nx` seconds, regardless of the TTL
   returned by the upstream.  Stored record TTLs are rewritten to that value and
@@ -123,47 +150,56 @@ port = 853
 url = "https://cloudflare-dns.com/dns-query"
 port = 443
 
+[dns.2]
 # Optional: order the transports of this table.  Default is
-# [ "dot", "doh", "ipv6", "ipv4" ]; unlisted transports are appended.
-order = [ "dot", "doh", "ipv6", "ipv4" ]
+# [ "doq", "dot", "doh", "ipv6", "ipv4" ]; unlisted transports are appended.
+order = [ "doq", "dot", "doh", "ipv6", "ipv4" ]
+
+# A table that uses DoQ.  The plain address is used as a connection hint, so
+# the DoQ hostname does not need the system resolver.
+[dns.3]
+ipv4 = [ "94.140.14.14" ]
+doq = "dns.adguard-dns.com"
 ```
 
 The simple forms are also accepted:
 
 ```toml
-ipv4 = [ "8.8.8.8" ]
-ipv6 = [ "2001:4860:4860::8888" ]
-dot = "dns.google"                    # port 853
-doh = "https://dns.google/dns-query"  # port 443
+ipv4 = [ "94.140.14.14" ]
+ipv6 = [ "2a10:50c0::ad1:ff" ]
+dot = "dns.adguard-dns.com"                  # port 853
+doq = "dns.adguard-dns.com"                  # port 853/UDP
+doh = "https://dns.adguard-dns.com/dns-query"  # port 443
 ```
 
 For a non-default port, either use the nested table shown above or an inline
 table:
 
 ```toml
-ipv4 = { addresses = [ "8.8.8.8" ], port = 5353 }
-dot = { host = "dns.google", port = 8853 }
-doh = { url = "https://dns.google/dns-query", port = 8443 }
+ipv4 = { addresses = [ "94.140.14.14" ], port = 5353 }
+dot = { host = "dns.adguard-dns.com", port = 8853 }
+doq = { host = "dns.adguard-dns.com", port = 8853 }
+doh = { url = "https://dns.adguard-dns.com/dns-query", port = 8443 }
 ```
 
 A table-level `port = 53` provides the default for every transport in that
-table, including DoT and DoH.  Set the port on the individual transport when
-they differ.
+table, including DoT, DoQ and DoH.  Set the port on the individual transport
+when they differ.
 
-Every table tries its transports in the order `dot`, `doh`, `ipv6`, `ipv4`, so
-encrypted transports win when the priority strategy reaches a table.  Override
-that per table:
+Every table tries its transports in the order `doq`, `dot`, `doh`, `ipv6`,
+`ipv4`, so encrypted transports win when the priority strategy reaches a table.
+Override that per table:
 
 ```toml
 [dns.2]
-order = [ "ipv4", "dot", "doh" ]
+order = [ "ipv4", "dot", "doq", "doh" ]
 ```
 
 Transports that are configured but missing from `order` are appended in the
 default order, and duplicates or an empty list are rejected.
 
-DoT and DoH hostnames are resolved to the plain `ipv4`/`ipv6` addresses of the
-same table before the system resolver is consulted, so this works even when
+DoT, DoQ and DoH hostnames are resolved to the plain `ipv4`/`ipv6` addresses of
+the same table before the system resolver is consulted, so this works even when
 `/etc/resolv.conf` points at dnscacher itself:
 
 ```toml
@@ -179,7 +215,7 @@ ipv6/ipv4 order), and TLS still verifies the certificate against the hostname.
 If those addresses do not answer or the certificate does not match, the system
 resolver is used as a fallback, so a table that pairs, say, Cloudflare plain
 DNS with `cloudflare-dns.com` still works.  When the table has no plain addresses, the
-hostname is resolved normally.  A `dot`/`doh` value that is already an IP
+hostname is resolved normally.  A `dot`/`doq`/`doh` value that is already an IP
 literal is used directly.
 
 `domains` restricts a group to those names and their subdomains.  When a
@@ -190,7 +226,7 @@ extra label (`*.example.com` matches `a.example.com` but not `example.com`).
 Priority strategies:
 
 - `order` — try endpoints by table number, and within each table by its
-  transport order (default `dot`, `doh`, `ipv6`, `ipv4`).
+  transport order (default `doq`, `dot`, `doh`, `ipv6`, `ipv4`).
 - `round-robin` — rotate the starting endpoint for every query.
 - `random` — shuffle endpoints for every query.
 - `all` — query every matching endpoint concurrently and use the first good
@@ -230,12 +266,15 @@ For service-specific log settings, see [doc/distros.md](doc/distros.md).
   responses.
 - `allow` — request DNSSEC when the client set DO and pass validation status
   (including AD) through unchanged.
-- `enforce` — always request DNSSEC and require the upstream's AD bit for
-  answers from clients that did not set CD.  Unvalidated answers are replaced
-  with SERVFAIL.  Clients that set CD opt out of this check.
+- `enforce` — query upstreams with DO and CD set, validate the chain of trust
+  locally against the built-in ICANN root anchors, and set AD only when every
+  answer and authority RRset is secure.  Unsigned zones are accepted without
+  AD; bogus signatures are replaced with SERVFAIL.  Clients that set CD opt out
+  of local validation and receive the raw response.
 
-This is not a local validator: `enforce` trusts a validating upstream's AD bit.
-Points to a validating resolver such as Cloudflare or Google when using it.
+Local validation queries DNSKEY, DS and NSEC records through the normal upstream
+selection, so the configured resolvers only need to return signed data.  They
+do not have to validate themselves.
 
 ### Hosts, deny lists and null-address filtering
 
@@ -343,12 +382,36 @@ local hosts address or PTR record always wins.
   forwarded.  Unsupported record types for that name get NODATA.
 - Only single-question IN-class queries are cached.  CHAOS and other classes
   get NOTIMP.
-- Every upstream attempt gets a fresh UDP socket and random message ID.
+- Every plain UDP attempt gets a fresh socket and a random message ID.  DoQ
+  queries use the RFC 9250 message ID of zero and are multiplexed over pooled
+  QUIC connections.
+- When a DoT or DoQ hostname resolves to several addresses, each address gets a
+  share of the configured timeout.  An unreachable IPv6 address therefore
+  cannot consume the whole budget and block failover to IPv4.
 - Responses are accepted only when the ID, opcode and question match.
 - Upstream DoH requests always use POST with `Content-Type: application/dns-message`.
+- DoH upstream responses are streamed and rejected as soon as they exceed the
+  64 KiB DNS message limit, so a hostile server cannot make the process buffer
+  an unbounded body.
 - The server advertises a 1232-byte EDNS payload upstream and truncates UDP
-  responses to the client's advertised size (512 bytes without EDNS).  DoT and
-  DoH responses are never truncated.
+  responses to the client's advertised size (512 bytes without EDNS).  DoT, DoQ
+  and DoH responses are never truncated.
+
+### Resource limits and DoS
+
+- UDP and DoQ processing each have a global in-flight cap of 1024 queries, and
+  each stream-oriented listener accepts at most 1024 simultaneous connections.
+- `max_connections_per_ip` (default 64) stops one address from occupying every
+  TCP/DoT/DoH/DoQ slot.  Set it to 0 to disable the cap.
+- `[server.rate_limit]` is the per-client query token bucket.  It is disabled by
+  default; enable it on any untrusted or public-facing listener.
+- DNS messages, DoH bodies, cached entries, snapshots and upstream DoH bodies
+  all have hard size limits.  TCP, DoT, DoH, DoQ and upstream attempts have
+  timeouts.
+- These bounds protect memory and CPU, but no application-level limit can stop
+  a volumetric flood.  For an internet-facing resolver also use a firewall,
+  provider DDoS protection, and OS-level connection/rate limits.
+
 ## Maintainer
 
 ez-me <66479626+ez-me@users.noreply.github.com>

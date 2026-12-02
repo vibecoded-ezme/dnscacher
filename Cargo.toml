@@ -1,19 +1,21 @@
 [package]
 name = "dnscacher"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 authors = ["ez-me <66479626+ez-me@users.noreply.github.com>"]
-description = "A caching DNS forwarder with UDP, TCP, DoT and DoH server and upstreams"
+description = "A caching DNS forwarder with UDP, TCP, DoT, DoQ and DoH server and upstreams"
 license = "MIT"
 repository = "https://github.com/vibecoded-ezme/dnscacher"
 readme = "README.md"
 
 [dependencies]
 # DNS
-hickory-proto = "0.26"
+hickory-proto = { version = "0.26", features = ["dnssec-ring"] }
+hickory-net = { version = "0.26", default-features = false, features = ["tokio", "dnssec-ring"] }
 
 # Async
 tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
 
 # Config & Serialization
 serde = { version = "1", features = ["derive"] }
@@ -27,7 +29,8 @@ moka = { version = "0.12", features = ["future"] }
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 
 # Upstream transports
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 webpki-roots = "1"
@@ -45,6 +48,7 @@ rand = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive", "env"] }
+libc = "0.2"
 
 [profile.release]
 lto = "fat"
