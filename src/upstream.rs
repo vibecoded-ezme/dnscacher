@@ -12,6 +12,7 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
+use bytes::{Buf, Bytes};
 use futures_util::{
     stream::{self, Stream},
     StreamExt,
@@ -57,6 +58,7 @@ struct Exchanger {
     timeout: Duration,
     doh: DohClients,
     doq: DoqClients,
+    h3: H3Clients,
     tls: TlsConnector,
     round_robin: Arc<AtomicUsize>,
 }
@@ -139,6 +141,128 @@ struct DoqState {
 }
 
 type DoqKey = (String, SocketAddr);
+
+type H3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+
+struct H3Connection {
+    sender: H3Sender,
+    driver: tokio::task::JoinHandle<()>,
+    connection: quinn::Connection,
+}
+
+impl Drop for H3Connection {
+    fn drop(&mut self) {
+        self.driver.abort();
+        self.connection
+            .close(quinn::VarInt::from_u32(0), b"connection closed");
+    }
+}
+
+/// Shared QUIC endpoints and pooled HTTP/3 connections used for DoH3.
+#[derive(Clone)]
+struct H3Clients {
+    config: Arc<quinn::ClientConfig>,
+    state: Arc<Mutex<H3State>>,
+}
+
+#[derive(Default)]
+struct H3State {
+    ipv4: Option<quinn::Endpoint>,
+    ipv6: Option<quinn::Endpoint>,
+    connections: HashMap<(String, SocketAddr), H3Connection>,
+}
+
+impl H3Clients {
+    fn new(config: quinn::ClientConfig) -> Self {
+        Self {
+            config: Arc::new(config),
+            state: Arc::new(Mutex::new(H3State::default())),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, H3State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn endpoint_for(&self, address: SocketAddr) -> Result<quinn::Endpoint> {
+        let mut state = self.state();
+        let slot = if address.is_ipv6() {
+            &mut state.ipv6
+        } else {
+            &mut state.ipv4
+        };
+        if let Some(endpoint) = slot {
+            return Ok(endpoint.clone());
+        }
+
+        let bind_address = if address.is_ipv6() {
+            SocketAddr::new(IpAddr::from([0u16; 8]), 0)
+        } else {
+            SocketAddr::new(IpAddr::from([0u8; 4]), 0)
+        };
+        let mut endpoint =
+            quinn::Endpoint::client(bind_address).context("failed to bind DoH3 client socket")?;
+        endpoint.set_default_client_config((*self.config).clone());
+        *slot = Some(endpoint.clone());
+        Ok(endpoint)
+    }
+
+    fn cached(&self, key: &(String, SocketAddr)) -> Option<H3Sender> {
+        let mut state = self.state();
+        if let Some(existing) = state.connections.get(key) {
+            if existing.connection.close_reason().is_none() && !existing.driver.is_finished() {
+                return Some(existing.sender.clone());
+            }
+        }
+        state.connections.remove(key);
+        None
+    }
+
+    fn invalidate(&self, key: &(String, SocketAddr)) {
+        self.state().connections.remove(key);
+    }
+
+    async fn connect(
+        &self,
+        key: (String, SocketAddr),
+        host: &str,
+        address: SocketAddr,
+    ) -> Result<H3Sender> {
+        let endpoint = self.endpoint_for(address)?;
+        let connecting = endpoint
+            .connect(address, host)
+            .with_context(|| format!("failed to start DoH3 connection to {host} ({address})"))?;
+        let connection = connecting
+            .await
+            .with_context(|| format!("DoH3 handshake with {host} ({address}) failed"))?;
+        let (mut driver, sender): (
+            h3::client::Connection<h3_quinn::Connection, Bytes>,
+            H3Sender,
+        ) = h3::client::builder()
+            .build(h3_quinn::Connection::new(connection.clone()))
+            .await
+            .with_context(|| format!("HTTP/3 setup with {host} ({address}) failed"))?;
+        let driver = tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+
+        let entry = H3Connection {
+            sender: sender.clone(),
+            driver,
+            connection,
+        };
+        let mut state = self.state();
+        if let Some(existing) = state.connections.get(&key) {
+            if existing.connection.close_reason().is_none() && !existing.driver.is_finished() {
+                return Ok(existing.sender.clone());
+            }
+        }
+        state.connections.insert(key, entry);
+        Ok(sender)
+    }
+}
 
 impl DoqClients {
     fn new(config: quinn::ClientConfig) -> Self {
@@ -266,7 +390,7 @@ impl Resolver {
 
         let mut quic_roots = RootCertStore::empty();
         quic_roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut quic_tls = ClientConfig::builder_with_provider(provider)
+        let mut quic_tls = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .context("failed to configure DoQ TLS")?
             .with_root_certificates(quic_roots)
@@ -283,12 +407,32 @@ impl Resolver {
         doq_transport.keep_alive_interval(Some(Duration::from_secs(15)));
         doq_config.transport_config(Arc::new(doq_transport));
 
+        let mut h3_roots = RootCertStore::empty();
+        h3_roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut h3_tls = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .context("failed to configure DoH3 TLS")?
+            .with_root_certificates(h3_roots)
+            .with_no_client_auth();
+        h3_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let h3_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(h3_tls)
+            .context("failed to configure DoH3 client TLS")?;
+        let mut h3_config = quinn::ClientConfig::new(Arc::new(h3_crypto));
+        let mut h3_transport = quinn::TransportConfig::default();
+        h3_transport.max_idle_timeout(Some(
+            quinn::IdleTimeout::try_from(timeout.max(Duration::from_secs(30)))
+                .context("invalid DoH3 idle timeout")?,
+        ));
+        h3_transport.keep_alive_interval(Some(Duration::from_secs(15)));
+        h3_config.transport_config(Arc::new(h3_transport));
+
         let exchanger = Exchanger {
             upstreams: Arc::new(upstreams),
             priority: config.dns.priority,
             timeout,
             doh: DohClients { fallback, hinted },
             doq: DoqClients::new(doq_config),
+            h3: H3Clients::new(h3_config),
             tls: TlsConnector::from(Arc::new(tls_config)),
             round_robin: Arc::new(AtomicUsize::new(0)),
         };
@@ -305,14 +449,15 @@ impl Resolver {
 
     /// Forward a client query upstream according to the configured priority
     /// and domain rules.  In `enforce` mode the answer is validated locally
-    /// (unless the client set CD) and bogus answers become an error.
+    /// unless the client set CD; `strict` mode ignores CD and always
+    /// validates.
     pub async fn resolve(
         &self,
         client_query: &Message,
         client_dnssec_ok: bool,
     ) -> Result<ResolvedAnswer> {
         let query = upstream_query(client_query, self.dnssec, client_dnssec_ok);
-        if self.dnssec == DnssecMode::Enforce && !client_query.metadata.checking_disabled {
+        if should_validate(self.dnssec, client_query.metadata.checking_disabled) {
             return self.resolve_validated(query).await;
         }
         self.exchanger.resolve_message(query).await
@@ -441,6 +586,7 @@ impl Exchanger {
                 self.timeout,
                 &self.doh,
                 &self.doq,
+                &self.h3,
                 &self.tls,
             )
             .await
@@ -495,10 +641,11 @@ impl Exchanger {
             let query = query.clone();
             let doh = self.doh.clone();
             let doq = self.doq.clone();
+            let h3 = self.h3.clone();
             let tls = self.tls.clone();
             let timeout = self.timeout;
             tasks.spawn(async move {
-                let response = exchange(&upstream, &query, timeout, &doh, &doq, &tls).await;
+                let response = exchange(&upstream, &query, timeout, &doh, &doq, &h3, &tls).await;
                 (upstream, response)
             });
         }
@@ -547,6 +694,7 @@ async fn exchange(
     timeout: Duration,
     doh: &DohClients,
     doq: &DoqClients,
+    h3: &H3Clients,
     tls: &TlsConnector,
 ) -> Result<Message> {
     // RFC 9250 requires the DNS message ID to be zero on DoQ streams.
@@ -570,6 +718,7 @@ async fn exchange(
                 exchange_doq(doq, host, *port, hints, &wire, timeout).await
             }
             Transport::Doh { url, hints } => exchange_doh(doh, url, hints, &wire).await,
+            Transport::Doh3 { url, hints } => exchange_doh3(h3, url, hints, &wire, timeout).await,
         }
     })
     .await
@@ -927,6 +1076,210 @@ async fn doq_query(connection: &quinn::Connection, wire: &[u8]) -> Result<Vec<u8
     Ok(raw)
 }
 
+async fn exchange_doh3(
+    clients: &H3Clients,
+    url: &Url,
+    hints: &[IpAddr],
+    wire: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("DoH3 URL has no host"))?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let deadline = Instant::now() + timeout;
+    let literal = host.parse::<IpAddr>().ok();
+    let mut attempts: Vec<SocketAddr> = Vec::new();
+
+    if let Some(address) = literal {
+        attempts.push(SocketAddr::new(address, port));
+    } else {
+        for hint in hints {
+            let address = SocketAddr::new(*hint, port);
+            if !attempts.contains(&address) {
+                attempts.push(address);
+            }
+        }
+    }
+
+    let mut last_error = None;
+    for (index, address) in attempts.iter().enumerate() {
+        match attempt_doh3(
+            clients,
+            host,
+            url,
+            *address,
+            wire,
+            deadline,
+            attempts.len() - index,
+        )
+        .await
+        {
+            Ok(raw) => return Ok(raw),
+            Err(error) => {
+                debug!(host = %host, %address, %error, "DoH3 address failed");
+                last_error = Some(error);
+            }
+        }
+    }
+
+    if literal.is_some() {
+        return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("DoH3 host {host} is unusable")));
+    }
+
+    debug!(
+        host = %host,
+        error = ?last_error,
+        "hinted DoH3 addresses failed, falling back to system resolution"
+    );
+
+    let resolved: Vec<SocketAddr> = lookup_host((host, port))
+        .await
+        .with_context(|| format!("failed to resolve DoH3 host {host}"))?
+        .filter(|address| !attempts.contains(address))
+        .collect();
+    for (index, address) in resolved.iter().enumerate() {
+        match attempt_doh3(
+            clients,
+            host,
+            url,
+            *address,
+            wire,
+            deadline,
+            resolved.len() - index,
+        )
+        .await
+        {
+            Ok(raw) => return Ok(raw),
+            Err(error) => {
+                debug!(host = %host, %address, %error, "DoH3 address failed");
+                last_error = Some(error);
+            }
+        }
+    }
+
+    if let Some(error) = last_error {
+        return Err(error);
+    }
+    bail!("DoH3 host {host} has no address")
+}
+
+async fn attempt_doh3(
+    clients: &H3Clients,
+    host: &str,
+    url: &Url,
+    address: SocketAddr,
+    wire: &[u8],
+    deadline: Instant,
+    attempts_left: usize,
+) -> Result<Vec<u8>> {
+    let Some(per_attempt) = attempt_timeout(deadline, attempts_left) else {
+        bail!("DoH3 exchange deadline exceeded");
+    };
+    tokio::time::timeout(
+        per_attempt,
+        exchange_doh3_at(clients, host, url, address, wire),
+    )
+    .await
+    .with_context(|| format!("DoH3 attempt to {host} ({address}) timed out"))?
+}
+
+async fn exchange_doh3_at(
+    clients: &H3Clients,
+    host: &str,
+    url: &Url,
+    address: SocketAddr,
+    wire: &[u8],
+) -> Result<Vec<u8>> {
+    let key = (host.to_ascii_lowercase(), address);
+    let mut last_error = None;
+
+    for attempt in 0..2 {
+        let mut sender = match clients.cached(&key) {
+            Some(sender) => sender,
+            None => match clients.connect(key.clone(), host, address).await {
+                Ok(sender) => sender,
+                Err(error) => {
+                    debug!(host = %host, %address, %error, "DoH3 connection failed");
+                    last_error = Some(error);
+                    continue;
+                }
+            },
+        };
+
+        match h3_request(&mut sender, url, wire).await {
+            Ok(raw) => return Ok(raw),
+            Err(error) => {
+                debug!(host = %host, %address, %error, "DoH3 query failed");
+                clients.invalidate(&key);
+                last_error = Some(error);
+                if attempt == 1 {
+                    break;
+                }
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("DoH3 query to {host} failed")))
+}
+
+async fn h3_request(sender: &mut H3Sender, url: &Url, wire: &[u8]) -> Result<Vec<u8>> {
+    let uri: http::Uri = url
+        .as_str()
+        .parse()
+        .with_context(|| format!("invalid DoH3 URL {url}"))?;
+    let request = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(uri)
+        .header(http::header::CONTENT_TYPE, "application/dns-message")
+        .header(http::header::ACCEPT, "application/dns-message")
+        .header(http::header::CONTENT_LENGTH, wire.len().to_string())
+        .body(())
+        .context("failed to build DoH3 request")?;
+
+    let mut stream = sender
+        .send_request(request)
+        .await
+        .context("failed to open DoH3 request stream")?;
+    stream
+        .send_data(Bytes::copy_from_slice(wire))
+        .await
+        .context("failed to send DoH3 request body")?;
+    stream
+        .finish()
+        .await
+        .context("failed to finish DoH3 request stream")?;
+
+    let response = stream
+        .recv_response()
+        .await
+        .context("failed to read DoH3 response headers")?;
+    if response.status() != http::StatusCode::OK {
+        bail!("DoH3 server returned HTTP {}", response.status());
+    }
+
+    let mut body = Vec::new();
+    while let Some(mut chunk) = stream
+        .recv_data()
+        .await
+        .context("failed to read DoH3 response body")?
+    {
+        if body.len() + chunk.remaining() > MAX_DNS_MESSAGE {
+            bail!("DoH3 response exceeds the DNS message size limit");
+        }
+        while chunk.has_remaining() {
+            let bytes = chunk.chunk();
+            body.extend_from_slice(bytes);
+            let length = bytes.len();
+            chunk.advance(length);
+        }
+    }
+    if body.is_empty() {
+        bail!("DoH3 server returned an empty DNS response");
+    }
+    Ok(body)
+}
+
 async fn exchange_doh(
     clients: &DohClients,
     url: &Url,
@@ -1029,6 +1382,14 @@ where
     Ok(buffer)
 }
 
+fn should_validate(dnssec: DnssecMode, checking_disabled: bool) -> bool {
+    match dnssec {
+        DnssecMode::Strict => true,
+        DnssecMode::Enforce => !checking_disabled,
+        DnssecMode::Allow | DnssecMode::Off => false,
+    }
+}
+
 fn upstream_query(client_query: &Message, dnssec: DnssecMode, client_dnssec_ok: bool) -> Message {
     let mut query = client_query.clone();
     query.metadata.id = rand::random();
@@ -1045,7 +1406,7 @@ fn upstream_query(client_query: &Message, dnssec: DnssecMode, client_dnssec_ok: 
     let dnssec_ok = match dnssec {
         DnssecMode::Off => false,
         DnssecMode::Allow => client_dnssec_ok,
-        DnssecMode::Enforce => true,
+        DnssecMode::Enforce | DnssecMode::Strict => true,
     };
 
     // Client EDNS options are intentionally not forwarded; a fresh OPT record
@@ -1100,7 +1461,91 @@ fn retryable_response(response: &Message) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use hickory_proto::{
+        op::{Message, MessageType, OpCode, Query},
+        rr::{Name, RecordType},
+    };
+
     use super::*;
+
+    fn query() -> Message {
+        let mut message = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
+        message.add_query(Query::query(
+            Name::from_ascii("example.com.").unwrap(),
+            RecordType::A,
+        ));
+        message
+    }
+
+    fn response_for(query: &Message) -> Message {
+        let mut response = Message::response(query.metadata.id, OpCode::Query);
+        response.metadata.recursion_available = true;
+        response.queries = query.queries.clone();
+        response
+    }
+
+    #[test]
+    fn accepts_a_matching_response() {
+        let query = query();
+        let response = response_for(&query);
+        assert!(validate_response(&query, &response).is_ok());
+    }
+
+    #[test]
+    fn rejects_poisoned_response_ids_and_questions() {
+        let query = query();
+
+        let mut response = response_for(&query);
+        response.metadata.id = query.metadata.id.wrapping_add(1);
+        assert!(validate_response(&query, &response).is_err());
+
+        let mut response = response_for(&query);
+        response.metadata.message_type = MessageType::Query;
+        assert!(validate_response(&query, &response).is_err());
+
+        let mut response = response_for(&query);
+        response.metadata.op_code = OpCode::Update;
+        assert!(validate_response(&query, &response).is_err());
+
+        let mut response = response_for(&query);
+        response.queries.clear();
+        assert!(validate_response(&query, &response).is_err());
+
+        let mut response = response_for(&query);
+        response.queries[0].name = Name::from_ascii("attacker.example.").unwrap();
+        assert!(validate_response(&query, &response).is_err());
+
+        let mut response = response_for(&query);
+        response.queries[0].query_type = RecordType::AAAA;
+        assert!(validate_response(&query, &response).is_err());
+
+        let mut response = response_for(&query);
+        response.queries[0].query_class = hickory_proto::rr::DNSClass::CH;
+        assert!(validate_response(&query, &response).is_err());
+
+        let mut response = response_for(&query);
+        response.add_query(Query::query(
+            Name::from_ascii("example.com.").unwrap(),
+            RecordType::A,
+        ));
+        assert!(validate_response(&query, &response).is_err());
+    }
+
+    #[test]
+    fn strict_dnssec_ignores_the_client_cd_bit() {
+        assert!(should_validate(DnssecMode::Strict, false));
+        assert!(should_validate(DnssecMode::Strict, true));
+        assert!(should_validate(DnssecMode::Enforce, false));
+        assert!(!should_validate(DnssecMode::Enforce, true));
+        assert!(!should_validate(DnssecMode::Allow, false));
+        assert!(!should_validate(DnssecMode::Off, false));
+
+        let query = query();
+        let prepared = upstream_query(&query, DnssecMode::Strict, false);
+        let edns = prepared.edns.as_ref().expect("EDNS is always set");
+        assert!(edns.flags().dnssec_ok);
+    }
 
     #[test]
     fn attempt_timeout_is_shared_between_addresses() {

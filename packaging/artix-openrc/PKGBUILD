@@ -6,7 +6,7 @@
 # The service is installed but not enabled automatically.
 
 pkgname=dnscacher-openrc
-pkgver=0.4.0
+pkgver=0.5.0
 pkgrel=1
 pkgdesc='OpenRC service scripts for dnscacher'
 arch=('any')

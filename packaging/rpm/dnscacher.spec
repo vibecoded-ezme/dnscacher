@@ -8,7 +8,7 @@
 
 # These defaults let the spec build without extra --define options.  The
 # build-rpm.sh wrapper overrides them from Cargo.toml and uname -m.
-%{!?dnscacher_version: %global dnscacher_version 0.4.0}
+%{!?dnscacher_version: %global dnscacher_version 0.5.0}
 %{!?dnscacher_release: %global dnscacher_release 1}
 %{!?dnscacher_arch: %global dnscacher_arch x86_64}
 
@@ -107,6 +107,12 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 
 %changelog
+* Wed Dec 02 2026 ez-me <66479626+ez-me@users.noreply.github.com> - 0.5.0-1
+- Add DNS-over-HTTPS/3 (HTTP/3) server and upstream support
+- Add client access lists, rebinding protection and DNS complexity limits
+- Add global rate-limit fallback and upstream concurrency limits
+- Harden cache snapshots and HTTP request/connection handling
+
 * Wed Dec 02 2026 ez-me <66479626+ez-me@users.noreply.github.com> - 0.4.0-1
 - Add DNS-over-QUIC (RFC 9250) server and upstream support
 - Add per-client connection limits and DoQ in-flight caps

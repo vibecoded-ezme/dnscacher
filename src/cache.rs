@@ -11,15 +11,25 @@
 //! not.
 
 use std::{
-    fs::OpenOptions,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+#[cfg(not(unix))]
+use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::{
+    ffi::{CString, OsStr, OsString},
+    fs::File,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{ffi::OsStrExt, fs::PermissionsExt},
+    },
+};
 
 use anyhow::{bail, Context, Result};
 use hickory_proto::{
@@ -348,63 +358,47 @@ fn write_snapshot(path: &Path, entries: Vec<(CacheKey, CacheEntry)>) -> Result<(
     )
 }
 
+#[cfg(unix)]
 fn write_disk(path: &Path, disk: &DiskCache) -> Result<()> {
-    let bytes = postcard::to_stdvec(&disk).context("failed to encode cache snapshot")?;
+    let bytes = postcard::to_stdvec(disk).context("failed to encode cache snapshot")?;
+    let (directory, name) = open_parent(path)?;
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-    }
-
-    let mut temporary = path.as_os_str().to_os_string();
+    let mut temporary = name.clone();
     temporary.push(format!(
         ".tmp.{}.{}",
         std::process::id(),
         SNAPSHOT_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    let temporary = PathBuf::from(temporary);
 
     let result = (|| -> Result<()> {
-        // create_new prevents following a symlink planted at the predictable
-        // temporary path.  The snapshot may contain cached DNS data and is
-        // private to the service account.
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-
-        let mut file = options
-            .open(&temporary)
-            .with_context(|| format!("failed to create {}", temporary.display()))?;
+        // Everything is relative to a pinned directory descriptor.  Replacing
+        // the configured path or its parent after this point cannot redirect
+        // the write to another directory or follow a planted symlink.
+        let mut file = openat(
+            &directory,
+            &temporary,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+        .with_context(|| format!("failed to create {}", path.display()))?;
         file.write_all(&bytes)
-            .with_context(|| format!("failed to write {}", temporary.display()))?;
+            .with_context(|| format!("failed to write {}", path.display()))?;
         file.sync_all()
-            .with_context(|| format!("failed to sync {}", temporary.display()))?;
-        #[cfg(unix)]
+            .with_context(|| format!("failed to sync {}", path.display()))?;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to set permissions on {}", temporary.display()))?;
+            .with_context(|| format!("failed to set permissions on {}", path.display()))?;
         drop(file);
 
-        std::fs::rename(&temporary, path)
+        renameat(&directory, &temporary, &name)
             .with_context(|| format!("failed to replace {}", path.display()))?;
-
-        // Make the rename durable.  Not every platform supports opening a
-        // directory; failure to sync it is not fatal for the cache.
-        #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Ok(directory) = std::fs::File::open(parent) {
-                    let _ = directory.sync_all();
-                }
-            }
-        }
+        directory
+            .sync_all()
+            .with_context(|| format!("failed to sync {}", path.display()))?;
         Ok(())
     })();
 
     if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+        let _ = unlinkat(&directory, &temporary);
     }
     result?;
 
@@ -417,24 +411,16 @@ fn write_disk(path: &Path, disk: &DiskCache) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn read_disk(path: &Path) -> Result<DiskCache> {
-    let link_metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("failed to stat {}", path.display()))?;
-    if link_metadata.file_type().is_symlink() {
-        bail!("cache snapshot {} is a symlink", path.display());
-    }
-    if !link_metadata.is_file() {
-        bail!("cache snapshot {} is not a regular file", path.display());
-    }
-
-    let mut options = OpenOptions::new();
-    options.read(true);
-    // Refuse to follow a symlink swapped in after the check above.
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW);
-    let file = options
-        .open(path)
-        .with_context(|| format!("failed to open {}", path.display()))?;
+    let (directory, name) = open_parent(path)?;
+    let file = openat(
+        &directory,
+        &name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    )
+    .with_context(|| format!("failed to open {}", path.display()))?;
     let metadata = file
         .metadata()
         .with_context(|| format!("failed to stat {}", path.display()))?;
@@ -463,10 +449,156 @@ fn read_disk(path: &Path) -> Result<DiskCache> {
         );
     }
 
-    let disk =
-        decode_snapshot(&bytes).with_context(|| format!("failed to decode {}", path.display()))?;
+    decode_snapshot(&bytes).with_context(|| format!("failed to decode {}", path.display()))
+}
 
-    Ok(disk)
+#[cfg(unix)]
+fn open_parent(path: &Path) -> Result<(File, OsString)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("snapshot path {} has no file name", path.display()))?
+        .to_os_string();
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create {}", parent.display()))?;
+
+    let parent_c = CString::new(parent.as_os_str().as_bytes())
+        .with_context(|| format!("snapshot path {:?} contains a NUL byte", parent))?;
+    let fd = unsafe {
+        libc::open(
+            parent_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("failed to open {}", parent.display()));
+    }
+    Ok((unsafe { File::from_raw_fd(fd) }, name))
+}
+
+#[cfg(unix)]
+fn openat(directory: &File, name: &OsStr, flags: i32, mode: u32) -> std::io::Result<File> {
+    let name = CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in file name"))?;
+    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags, mode) };
+    if fd < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(unix)]
+fn renameat(directory: &File, from: &OsStr, to: &OsStr) -> std::io::Result<()> {
+    let from = CString::new(from.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in file name"))?;
+    let to = CString::new(to.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in file name"))?;
+    let result = unsafe {
+        libc::renameat(
+            directory.as_raw_fd(),
+            from.as_ptr(),
+            directory.as_raw_fd(),
+            to.as_ptr(),
+        )
+    };
+    if result < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn unlinkat(directory: &File, name: &OsStr) -> std::io::Result<()> {
+    let name = CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in file name"))?;
+    let result = unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) };
+    if result < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+fn write_disk(path: &Path, disk: &DiskCache) -> Result<()> {
+    let bytes = postcard::to_stdvec(disk).context("failed to encode cache snapshot")?;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+    }
+
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        SNAPSHOT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temporary = PathBuf::from(temporary);
+
+    let result = (|| -> Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = options
+            .open(&temporary)
+            .with_context(|| format!("failed to create {}", temporary.display()))?;
+        file.write_all(&bytes)
+            .with_context(|| format!("failed to write {}", temporary.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync {}", temporary.display()))?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+            .with_context(|| format!("failed to replace {}", path.display()))?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn read_disk(path: &Path) -> Result<DiskCache> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    let file = options
+        .open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to stat {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("cache snapshot {} is not a regular file", path.display());
+    }
+    if metadata.len() > MAX_SNAPSHOT_BYTES {
+        bail!(
+            "cache snapshot {} is too large ({} bytes)",
+            path.display(),
+            metadata.len()
+        );
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SNAPSHOT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
+        bail!(
+            "cache snapshot {} grew beyond the {} byte limit",
+            path.display(),
+            MAX_SNAPSHOT_BYTES
+        );
+    }
+    decode_snapshot(&bytes).with_context(|| format!("failed to decode {}", path.display()))
 }
 
 /// Decode and validate a snapshot from memory.  Shared by file loading and
@@ -807,6 +939,28 @@ mod tests {
             let directory = dir.join("directory.bin");
             std::fs::create_dir(&directory).unwrap();
             assert!(read_snapshot(&directory).is_err());
+
+            // A symlinked parent directory must not be followed.
+            let linked_dir = dir.join("linked-dir");
+            std::os::unix::fs::symlink(&dir, &linked_dir).unwrap();
+            assert!(read_snapshot(&linked_dir.join("cache.bin")).is_err());
+            assert!(cache.save_to(&linked_dir.join("cache.bin")).await.is_err());
+        }
+
+        #[cfg(unix)]
+        {
+            // Replacing a symlink must replace the link itself and never write
+            // through it to the target.
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, b"do not clobber").unwrap();
+            let link = dir.join("cache-link.bin");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            cache.save_to(&link).await.unwrap();
+            assert_eq!(std::fs::read(&victim).unwrap(), b"do not clobber");
+            assert!(!std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
         }
 
         let bytes = std::fs::read(&path).unwrap();

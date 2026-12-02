@@ -7,12 +7,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use hickory_proto::{
     op::{Edns, Message, OpCode, ResponseCode},
     rr::{
@@ -28,7 +28,7 @@ use hyper::{
     Method, Request, Response, StatusCode,
 };
 use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto::Builder as HttpBuilder,
 };
 use tokio::{
@@ -43,7 +43,10 @@ use tracing::{debug, info, trace, warn};
 
 use crate::{
     cache::{now_unix, CacheKey, DnsCache},
-    config::{DenyMode, DnssecMode, RateLimitConfig, ServerConfig as ServerSettings},
+    config::{
+        DenyMode, DnssecMode, LimitsConfig, QueryLogConfig, RateLimitConfig,
+        ServerConfig as ServerSettings,
+    },
     hosts::{Addresses, HostsStore},
     rules::{Rewrite, RulesStore},
     upstream::{ResolvedAnswer, Resolver},
@@ -52,11 +55,11 @@ use crate::{
 const HOSTS_TTL: u32 = 60;
 const DENY_TTL: u32 = 60;
 const REWRITE_TTL: u32 = 60;
-const MAX_REWRITE_DEPTH: usize = 8;
 const SERVER_EDNS_PAYLOAD: u16 = 1232;
 const MAX_UDP_PAYLOAD: u16 = 4096;
 const MAX_UDP_IN_FLIGHT: usize = 1024;
 const MAX_DOQ_IN_FLIGHT: usize = 1024;
+const MAX_DOH3_IN_FLIGHT: usize = 1024;
 const MAX_TCP_CONNECTIONS: usize = 1024;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DOT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -78,6 +81,12 @@ pub struct AppState {
     pub deny: DenyMode,
     pub rate_limit: RateLimiter,
     pub client_connections: ClientConnections,
+    pub upstream_limits: UpstreamLimits,
+    pub access: crate::config::AccessConfig,
+    pub limits: LimitsConfig,
+    pub query_log: QueryLogConfig,
+    pub rebinding: bool,
+    pub rebinding_exceptions: Vec<String>,
 }
 
 /// Caps simultaneous stream-oriented connections per client IP.  A single
@@ -142,7 +151,6 @@ impl Drop for ClientConnectionGuard {
 
 const RATE_BUCKET_IDLE: Duration = Duration::from_secs(300);
 const RATE_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
-const RATE_MAX_BUCKETS: usize = 65_536;
 
 struct RateBucket {
     tokens: f64,
@@ -151,26 +159,41 @@ struct RateBucket {
 
 struct RateState {
     buckets: HashMap<IpAddr, RateBucket>,
+    global: RateBucket,
     last_cleanup: Instant,
 }
 
-/// Token-bucket limiter applied independently to every client IP.
+/// Token-bucket limiter applied independently to every client IP.  When the
+/// per-client table is full, new clients share a global fallback bucket
+/// instead of resetting everyone's allowance.
 pub struct RateLimiter {
     state: Mutex<RateState>,
     qps: f64,
     burst: f64,
+    global_qps: f64,
+    global_burst: f64,
+    max_clients: usize,
     enabled: bool,
 }
 
 impl RateLimiter {
     pub fn new(config: &RateLimitConfig) -> Self {
+        let now = Instant::now();
+        let global_burst = f64::from(config.effective_global_burst());
         Self {
             state: Mutex::new(RateState {
                 buckets: HashMap::new(),
-                last_cleanup: Instant::now(),
+                global: RateBucket {
+                    tokens: global_burst,
+                    updated: now,
+                },
+                last_cleanup: now,
             }),
             qps: f64::from(config.qps),
             burst: f64::from(config.effective_burst()),
+            global_qps: f64::from(config.effective_global_qps()),
+            global_burst,
+            max_clients: config.max_clients.max(1),
             enabled: config.enabled(),
         }
     }
@@ -186,32 +209,109 @@ impl RateLimiter {
         let mut state = self.state.lock().expect("rate limiter poisoned");
 
         if now.duration_since(state.last_cleanup) >= RATE_CLEANUP_INTERVAL
-            || state.buckets.len() >= RATE_MAX_BUCKETS
+            || state.buckets.len() >= self.max_clients
         {
             state
                 .buckets
                 .retain(|_, bucket| now.duration_since(bucket.updated) < RATE_BUCKET_IDLE);
             state.last_cleanup = now;
-            // Still full of active clients: reset rather than grow without
-            // bound.  Limits recover within one burst.
-            if state.buckets.len() >= RATE_MAX_BUCKETS {
-                state.buckets.clear();
-            }
         }
 
-        let bucket = state.buckets.entry(client).or_insert(RateBucket {
-            tokens: self.burst,
-            updated: now,
-        });
-        let elapsed = now.duration_since(bucket.updated).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * self.qps).min(self.burst);
-        bucket.updated = now;
+        if let Some(bucket) = state.buckets.get_mut(&client) {
+            return consume(bucket, self.qps, self.burst, now);
+        }
 
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            true
-        } else {
-            false
+        if state.buckets.len() < self.max_clients {
+            let mut bucket = RateBucket {
+                tokens: self.burst,
+                updated: now,
+            };
+            let allowed = consume(&mut bucket, self.qps, self.burst, now);
+            state.buckets.insert(client, bucket);
+            return allowed;
+        }
+
+        // The per-client table is full of active entries.  Keep those
+        // buckets and apply a shared fallback limit rather than clearing the
+        // map (which would reset every client's allowance).
+        consume(&mut state.global, self.global_qps, self.global_burst, now)
+    }
+}
+
+fn consume(bucket: &mut RateBucket, qps: f64, burst: f64, now: Instant) -> bool {
+    let elapsed = now.duration_since(bucket.updated).as_secs_f64();
+    bucket.tokens = (bucket.tokens + elapsed * qps).min(burst);
+    bucket.updated = now;
+    if bucket.tokens >= 1.0 {
+        bucket.tokens -= 1.0;
+        true
+    } else {
+        false
+    }
+}
+
+/// Caps simultaneous upstream resolutions globally and per client.  A permit
+/// is held for one client query, covering every upstream attempt and any
+/// DNSSEC validation lookups it triggers.
+type ClientCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
+
+pub struct UpstreamLimits {
+    global: Option<Arc<Semaphore>>,
+    per_client: ClientCounts,
+    per_client_limit: usize,
+}
+
+pub struct UpstreamGuard {
+    _global: Option<tokio::sync::OwnedSemaphorePermit>,
+    per_client: Option<(ClientCounts, IpAddr)>,
+}
+
+impl UpstreamLimits {
+    pub fn new(global_limit: usize, per_client_limit: usize) -> Self {
+        Self {
+            global: (global_limit > 0).then(|| Arc::new(Semaphore::new(global_limit))),
+            per_client: Arc::new(Mutex::new(HashMap::new())),
+            per_client_limit,
+        }
+    }
+
+    pub fn try_acquire(&self, client: IpAddr) -> Option<UpstreamGuard> {
+        let global = match &self.global {
+            Some(semaphore) => Some(semaphore.clone().try_acquire_owned().ok()?),
+            None => None,
+        };
+
+        if self.per_client_limit == 0 {
+            return Some(UpstreamGuard {
+                _global: global,
+                per_client: None,
+            });
+        }
+
+        let mut counts = self.per_client.lock().expect("upstream limiter poisoned");
+        let active = counts.entry(client).or_insert(0);
+        if *active >= self.per_client_limit {
+            return None;
+        }
+        *active += 1;
+        Some(UpstreamGuard {
+            _global: global,
+            per_client: Some((self.per_client.clone(), client)),
+        })
+    }
+}
+
+impl Drop for UpstreamGuard {
+    fn drop(&mut self) {
+        let Some((counts, client)) = self.per_client.take() else {
+            return;
+        };
+        let mut counts = counts.lock().expect("upstream limiter poisoned");
+        if let Some(active) = counts.get_mut(&client) {
+            *active -= 1;
+            if *active == 0 {
+                counts.remove(&client);
+            }
         }
     }
 }
@@ -336,7 +436,12 @@ pub async fn start(
                         state.clone(),
                         listener,
                         acceptor.clone(),
-                        path.clone(),
+                        DohSettings {
+                            path: path.clone(),
+                            max_concurrent_streams: doh.max_concurrent_streams,
+                            request_timeout: Duration::from_secs(doh.request_timeout),
+                            connection_timeout: Duration::from_secs(doh.connection_timeout),
+                        },
                         shutdown.clone(),
                     )));
                 }
@@ -347,6 +452,36 @@ pub async fn start(
         }
         if !bound_doh {
             bail!("failed to bind any DoH listener on port {}", doh.port);
+        }
+    }
+
+    if let Some(doh3) = &settings.doh3 {
+        let config =
+            crate::tls::load_h3_server_config(&doh3.cert, &doh3.key, doh3.max_concurrent_streams)?;
+        let path = Arc::<str>::from(doh3.path.as_str());
+        let mut bound_doh3 = false;
+        for address in doh3.listen_addresses(settings) {
+            let socket_address = SocketAddr::new(*address, doh3.port);
+            match quinn::Endpoint::server(config.clone(), socket_address) {
+                Ok(endpoint) => {
+                    bound_doh3 = true;
+                    info!(%socket_address, path = %path, "listening on DNS over HTTPS/3");
+                    handles.push(tokio::spawn(doh3_loop(
+                        state.clone(),
+                        endpoint,
+                        path.clone(),
+                        Duration::from_secs(doh3.request_timeout),
+                        Duration::from_secs(doh3.connection_timeout),
+                        shutdown.clone(),
+                    )));
+                }
+                Err(error) => {
+                    warn!(%socket_address, %error, "failed to bind DoH3 listener");
+                }
+            }
+        }
+        if !bound_doh3 {
+            bail!("failed to bind any DoH3 listener on port {}", doh3.port);
         }
     }
 
@@ -373,6 +508,11 @@ async fn udp_loop(
                         continue;
                     }
                 };
+
+                if !state.access.allows(peer.ip()) {
+                    debug!(%peer, "dropping UDP query: client address is not allowed");
+                    continue;
+                }
 
                 let permit = match in_flight.clone().try_acquire_owned() {
                     Ok(permit) => permit,
@@ -423,6 +563,11 @@ async fn tcp_loop(
                     }
                 };
 
+                if !state.access.allows(peer.ip()) {
+                    debug!(%peer, "dropping TCP connection: client address is not allowed");
+                    continue;
+                }
+
                 let permit = match connections.clone().try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {
@@ -468,6 +613,11 @@ async fn dot_loop(
                         continue;
                     }
                 };
+
+                if !state.access.allows(peer.ip()) {
+                    debug!(%peer, "dropping DoT connection: client address is not allowed");
+                    continue;
+                }
 
                 let permit = match connections.clone().try_acquire_owned() {
                     Ok(permit) => permit,
@@ -518,10 +668,17 @@ async fn doq_loop(
                 };
                 let peer = incoming.remote_address();
 
+                if !state.access.allows(peer.ip()) {
+                    debug!(%peer, "dropping DoQ connection: client address is not allowed");
+                    incoming.refuse();
+                    continue;
+                }
+
                 let permit = match connections.clone().try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {
                         warn!(%peer, "dropping DoQ connection: too many connections");
+                        incoming.refuse();
                         continue;
                     }
                 };
@@ -560,11 +717,19 @@ async fn doq_loop(
 }
 
 fn is_doq_connection(connection: &quinn::Connection) -> bool {
+    has_alpn(connection, b"doq")
+}
+
+fn is_h3_connection(connection: &quinn::Connection) -> bool {
+    has_alpn(connection, b"h3")
+}
+
+fn has_alpn(connection: &quinn::Connection, expected: &[u8]) -> bool {
     connection
         .handshake_data()
         .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
         .and_then(|data| data.protocol)
-        .map(|protocol| protocol == b"doq")
+        .map(|protocol| protocol == expected)
         .unwrap_or(false)
 }
 
@@ -660,14 +825,346 @@ async fn handle_doq_stream(
     let _ = send.finish();
 }
 
+struct DohSettings {
+    path: Arc<str>,
+    max_concurrent_streams: u32,
+    request_timeout: Duration,
+    connection_timeout: Duration,
+}
+
+async fn doh3_loop(
+    state: Arc<AppState>,
+    endpoint: quinn::Endpoint,
+    path: Arc<str>,
+    request_timeout: Duration,
+    connection_timeout: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let connections = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
+    let in_flight = Arc::new(Semaphore::new(MAX_DOH3_IN_FLIGHT));
+
+    loop {
+        tokio::select! {
+            _ = shutdown_requested(&mut shutdown) => break,
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else {
+                    break;
+                };
+                let peer = incoming.remote_address();
+
+                if !state.access.allows(peer.ip()) {
+                    debug!(%peer, "dropping DoH3 connection: client address is not allowed");
+                    incoming.refuse();
+                    continue;
+                }
+
+                let permit = match connections.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        warn!(%peer, "dropping DoH3 connection: too many connections");
+                        incoming.refuse();
+                        continue;
+                    }
+                };
+
+                let Some(connection_guard) = state.client_connections.try_acquire(peer.ip()) else {
+                    warn!(%peer, "dropping DoH3 connection: per-client connection limit exceeded");
+                    incoming.refuse();
+                    continue;
+                };
+
+                let state = state.clone();
+                let path = path.clone();
+                let in_flight = in_flight.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _connection_guard = connection_guard;
+                    match timeout(TLS_HANDSHAKE_TIMEOUT, incoming).await {
+                        Ok(Ok(connection)) => {
+                            if !is_h3_connection(&connection) {
+                                debug!(%peer, "DoH3 handshake did not negotiate the h3 ALPN");
+                                connection.close(
+                                    quinn::VarInt::from_u32(DOQ_PROTOCOL_ERROR),
+                                    b"h3 ALPN required",
+                                );
+                                return;
+                            }
+                            handle_doh3_connection(
+                                state,
+                                connection,
+                                peer,
+                                path,
+                                request_timeout,
+                                connection_timeout,
+                                in_flight,
+                            )
+                            .await;
+                        }
+                        Ok(Err(error)) => debug!(%peer, %error, "DoH3 handshake failed"),
+                        Err(_) => debug!(%peer, "DoH3 handshake timed out"),
+                    }
+                });
+            }
+        }
+    }
+
+    endpoint.close(quinn::VarInt::from_u32(DOQ_NO_ERROR), b"shutdown");
+}
+
+async fn handle_doh3_connection(
+    state: Arc<AppState>,
+    connection: quinn::Connection,
+    peer: SocketAddr,
+    path: Arc<str>,
+    request_timeout: Duration,
+    connection_timeout: Duration,
+    in_flight: Arc<Semaphore>,
+) {
+    let mut h3_connection =
+        match h3::server::Connection::new(h3_quinn::Connection::new(connection.clone())).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                debug!(%peer, %error, "failed to establish HTTP/3 connection");
+                connection.close(quinn::VarInt::from_u32(DOQ_PROTOCOL_ERROR), b"h3 error");
+                return;
+            }
+        };
+
+    let loop_result = timeout(connection_timeout, async {
+        loop {
+            match h3_connection.accept().await {
+                Ok(Some(resolver)) => {
+                    let permit = match in_flight.clone().try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            debug!(%peer, "rejecting DoH3 request: too many in-flight requests");
+                            continue;
+                        }
+                    };
+
+                    let state = state.clone();
+                    let path = path.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        match timeout(
+                            request_timeout,
+                            handle_doh3_request(&state, peer, &path, resolver),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => debug!(%peer, %error, "DoH3 request failed"),
+                            Err(_) => debug!(%peer, "DoH3 request timed out"),
+                        }
+                    });
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    debug!(%peer, %error, "DoH3 connection closed");
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+
+    if loop_result.is_err() {
+        debug!(%peer, "DoH3 connection timed out");
+    }
+    connection.close(quinn::VarInt::from_u32(DOQ_NO_ERROR), b"closed");
+}
+
+async fn handle_doh3_request<C>(
+    state: &AppState,
+    peer: SocketAddr,
+    path: &str,
+    resolver: h3::server::RequestResolver<C, Bytes>,
+) -> Result<()>
+where
+    C: h3::quic::Connection<Bytes>,
+    C::BidiStream: h3::quic::SendStream<Bytes> + h3::quic::RecvStream,
+{
+    let (request, mut stream) = resolver
+        .resolve_request()
+        .await
+        .context("failed to read DoH3 request")?;
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let has_dns_content_type = request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(|value| value.trim().eq_ignore_ascii_case(DNS_MESSAGE_MEDIA_TYPE))
+        .unwrap_or(false);
+
+    if uri.path() != path {
+        return send_h3_response(
+            &mut stream,
+            StatusCode::NOT_FOUND,
+            "text/plain; charset=utf-8",
+            b"not found\n",
+        )
+        .await;
+    }
+
+    if !state.rate_limit.allow(peer.ip()) {
+        debug!(%peer, "rate limit exceeded; refusing DoH3 request");
+        return send_h3_response(
+            &mut stream,
+            StatusCode::TOO_MANY_REQUESTS,
+            "text/plain; charset=utf-8",
+            b"rate limit exceeded\n",
+        )
+        .await;
+    }
+
+    let wire = match method {
+        Method::POST => {
+            if !has_dns_content_type {
+                return send_h3_response(
+                    &mut stream,
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "text/plain; charset=utf-8",
+                    b"expected Content-Type: application/dns-message\n",
+                )
+                .await;
+            }
+
+            let mut body = Vec::new();
+            while let Some(mut chunk) = stream
+                .recv_data()
+                .await
+                .context("failed to read DoH3 request body")?
+            {
+                if body.len() + chunk.remaining() > DOH_MAX_BODY {
+                    return send_h3_response(
+                        &mut stream,
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "text/plain; charset=utf-8",
+                        b"DNS message too large\n",
+                    )
+                    .await;
+                }
+                while chunk.has_remaining() {
+                    let bytes = chunk.chunk();
+                    body.extend_from_slice(bytes);
+                    let length = bytes.len();
+                    chunk.advance(length);
+                }
+            }
+            body
+        }
+        Method::GET => {
+            let Some(encoded) = query_parameter(&uri, "dns") else {
+                return send_h3_response(
+                    &mut stream,
+                    StatusCode::BAD_REQUEST,
+                    "text/plain; charset=utf-8",
+                    b"missing dns query parameter\n",
+                )
+                .await;
+            };
+            match decode_dns_parameter(&encoded) {
+                Some(wire) => wire,
+                None => {
+                    return send_h3_response(
+                        &mut stream,
+                        StatusCode::BAD_REQUEST,
+                        "text/plain; charset=utf-8",
+                        b"invalid dns query parameter\n",
+                    )
+                    .await;
+                }
+            }
+        }
+        _ => {
+            return send_h3_response(
+                &mut stream,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "text/plain; charset=utf-8",
+                b"method not allowed\n",
+            )
+            .await;
+        }
+    };
+
+    if wire.is_empty() {
+        return send_h3_response(
+            &mut stream,
+            StatusCode::BAD_REQUEST,
+            "text/plain; charset=utf-8",
+            b"empty DNS message\n",
+        )
+        .await;
+    }
+
+    match handle(state, &wire, peer, false).await {
+        Some(response) => {
+            send_h3_response(
+                &mut stream,
+                StatusCode::OK,
+                DNS_MESSAGE_MEDIA_TYPE,
+                &response,
+            )
+            .await
+        }
+        None => {
+            send_h3_response(
+                &mut stream,
+                StatusCode::BAD_REQUEST,
+                "text/plain; charset=utf-8",
+                b"not a DNS query\n",
+            )
+            .await
+        }
+    }
+}
+
+async fn send_h3_response<S>(
+    stream: &mut h3::server::RequestStream<S, Bytes>,
+    status: StatusCode,
+    content_type: &str,
+    body: &[u8],
+) -> Result<()>
+where
+    S: h3::quic::SendStream<Bytes>,
+{
+    let response = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, content_type)
+        .body(())
+        .context("failed to build DoH3 response")?;
+    stream
+        .send_response(response)
+        .await
+        .context("failed to send DoH3 response headers")?;
+    if !body.is_empty() {
+        stream
+            .send_data(Bytes::copy_from_slice(body))
+            .await
+            .context("failed to send DoH3 response body")?;
+    }
+    stream
+        .finish()
+        .await
+        .context("failed to finish DoH3 response stream")
+}
+
 async fn doh_loop(
     state: Arc<AppState>,
     listener: TcpListener,
     acceptor: TlsAcceptor,
-    path: Arc<str>,
+    settings: DohSettings,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let connections = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
+    let DohSettings {
+        path,
+        max_concurrent_streams,
+        request_timeout,
+        connection_timeout,
+    } = settings;
 
     loop {
         tokio::select! {
@@ -681,6 +1178,11 @@ async fn doh_loop(
                         continue;
                     }
                 };
+
+                if !state.access.allows(peer.ip()) {
+                    debug!(%peer, "dropping DoH connection: client address is not allowed");
+                    continue;
+                }
 
                 let permit = match connections.clone().try_acquire_owned() {
                     Ok(permit) => permit,
@@ -718,18 +1220,46 @@ async fn doh_loop(
                         let state = state.clone();
                         let path = path.clone();
                         async move {
-                            Ok::<_, std::convert::Infallible>(
-                                doh_request(&state, peer, &path, request).await,
+                            let response = match timeout(
+                                request_timeout,
+                                doh_request(&state, peer, &path, request),
                             )
+                            .await
+                            {
+                                Ok(response) => response,
+                                Err(_) => {
+                                    debug!(%peer, "DoH request timed out");
+                                    http_text(StatusCode::REQUEST_TIMEOUT, "request timed out")
+                                }
+                            };
+                            Ok::<_, std::convert::Infallible>(response)
                         }
                     });
 
-                    let builder = HttpBuilder::new(TokioExecutor::new());
-                    if let Err(error) = builder
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await
+                    let mut builder = HttpBuilder::new(TokioExecutor::new());
+                    builder
+                        .http1()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Some(request_timeout));
+                    builder
+                        .http2()
+                        .timer(TokioTimer::new())
+                        .keep_alive_timeout(connection_timeout)
+                        .max_concurrent_streams(if max_concurrent_streams == 0 {
+                            None
+                        } else {
+                            Some(max_concurrent_streams)
+                        });
+
+                    match timeout(
+                        connection_timeout,
+                        builder.serve_connection(TokioIo::new(stream), service),
+                    )
+                    .await
                     {
-                        debug!(%peer, %error, "DoH connection failed");
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => debug!(%peer, %error, "DoH connection failed"),
+                        Err(_) => debug!(%peer, "DoH connection timed out"),
                     }
                 });
             }
@@ -952,20 +1482,32 @@ where
 /// Process a raw DNS message.  Returns the encoded response, or `None` when
 /// the input is not a query and should be ignored.
 async fn handle(state: &AppState, wire: &[u8], peer: SocketAddr, udp: bool) -> Option<Vec<u8>> {
+    let log_client = state.query_log.client(peer);
     let request = match Message::from_vec(wire) {
         Ok(request) => request,
         Err(error) => {
-            debug!(%peer, %error, "dropping malformed DNS message");
+            debug!(peer = %log_client, %error, "dropping malformed DNS message");
             return form_error(wire);
         }
     };
 
     if request.metadata.message_type != hickory_proto::op::MessageType::Query {
-        trace!(%peer, "ignoring non-query message");
+        trace!(peer = %log_client, "ignoring non-query message");
         return None;
     }
 
+    if !state.limits.accepts(&request) {
+        debug!(peer = %log_client, "dropping DNS message that exceeds complexity limits");
+        return form_error(wire);
+    }
+
     let response = process(state, &request, peer).await;
+    if !state.limits.accepts(&response) {
+        warn!(peer = %log_client, "response exceeds configured complexity limits");
+        return error_response(&request, ResponseCode::ServFail)
+            .to_vec()
+            .ok();
+    }
     let client_edns = request.edns.clone();
     let byte_limit = if udp {
         client_edns
@@ -980,7 +1522,7 @@ async fn handle(state: &AppState, wire: &[u8], peer: SocketAddr, udp: bool) -> O
     let mut encoded = match response.to_vec() {
         Ok(encoded) => encoded,
         Err(error) => {
-            warn!(%peer, %error, "failed to encode DNS response");
+            warn!(peer = %log_client, %error, "failed to encode DNS response");
             return None;
         }
     };
@@ -990,16 +1532,24 @@ async fn handle(state: &AppState, wire: &[u8], peer: SocketAddr, udp: bool) -> O
         encoded = match truncated.to_vec() {
             Ok(encoded) => encoded,
             Err(error) => {
-                warn!(%peer, %error, "failed to encode truncated DNS response");
+                warn!(peer = %log_client, %error, "failed to encode truncated DNS response");
                 return None;
             }
         };
         if encoded.len() > usize::from(byte_limit) {
-            warn!(%peer, bytes = encoded.len(), limit = byte_limit, "truncated response still exceeds client payload limit");
+            warn!(peer = %log_client, bytes = encoded.len(), limit = byte_limit, "truncated response still exceeds client payload limit");
         }
     }
 
     Some(encoded)
+}
+
+macro_rules! query_debug {
+    ($state:expr, $($arg:tt)*) => {
+        if $state.query_log.enabled {
+            debug!($($arg)*);
+        }
+    };
 }
 
 async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Message {
@@ -1013,6 +1563,8 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
     let query = &request.queries[0];
     let query_name = query.name.to_lowercase().to_ascii();
     let query_type = query.query_type;
+    let log_client = state.query_log.client(peer);
+    let log_name = state.query_log.name(&query_name);
     let client_dnssec_ok = request
         .edns
         .as_ref()
@@ -1026,13 +1578,13 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
     // Local hosts records always win over rewrites, the cache and upstreams.
     let hosts = state.hosts.get();
     if let Some(addresses) = hosts.lookup(&query_name) {
-        debug!(%peer, name = %query_name, ?query_type, "answered from hosts file");
+        query_debug!(state, peer = %log_client, name = %log_name, ?query_type, "answered from hosts file");
         return local_address_response(request, &addresses, query_type);
     }
 
     if query_type == RecordType::PTR {
         if let Some(hostname) = hosts.lookup_ptr(&query_name) {
-            debug!(%peer, name = %query_name, "answered reverse lookup from hosts file");
+            query_debug!(state, peer = %log_client, name = %log_name, "answered reverse lookup from hosts file");
             return ptr_response(request, &hostname);
         }
     }
@@ -1040,7 +1592,7 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
     let dnssec_ok = match state.dnssec {
         DnssecMode::Off => false,
         DnssecMode::Allow => client_dnssec_ok,
-        DnssecMode::Enforce => true,
+        DnssecMode::Enforce | DnssecMode::Strict => true,
     };
 
     let Some(cache_key) = CacheKey::from_query(request, dnssec_ok) else {
@@ -1055,7 +1607,7 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
     }
 
     if let Some(address) = hosts.denied(&query_name) {
-        debug!(%peer, name = %query_name, "domain matched deny list");
+        query_debug!(state, peer = %log_client, name = %log_name, "domain matched deny list");
         return deny_response(request, state.deny, query_type, address);
     }
 
@@ -1065,9 +1617,9 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
         let mut response = entry.message;
         decrement_ttls(&mut response, age);
         finalize_response(request, &mut response, state.dnssec);
-        debug!(
-            %peer,
-            name = %query_name,
+        query_debug!(state,
+            peer = %log_client,
+            name = %log_name,
             ?query_type,
             age,
             negative = entry.negative,
@@ -1075,6 +1627,11 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
         );
         return response;
     }
+
+    let Some(_upstream_guard) = state.upstream_limits.try_acquire(peer.ip()) else {
+        warn!(peer = %log_client, "upstream concurrency limit exceeded");
+        return error_response(request, ResponseCode::ServFail);
+    };
 
     match state.resolver.resolve(request, client_dnssec_ok).await {
         Ok(answer) => {
@@ -1087,10 +1644,11 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
                 .map(|upstream| upstream.table.as_str())
                 .unwrap_or("dnssec");
 
-            if apply_null_answer_policy(request, &mut response, state.deny) {
-                debug!(
-                    %peer,
-                    name = %query_name,
+            let locally_rewritten = apply_null_answer_policy(request, &mut response, state.deny);
+            if locally_rewritten {
+                query_debug!(state,
+                    peer = %log_client,
+                    name = %log_name,
                     ?query_type,
                     deny = ?state.deny,
                     upstream_table,
@@ -1098,10 +1656,32 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
                 );
             }
 
+            if !locally_rewritten && blocks_rebinding(state, &query_name, &response) {
+                warn!(
+                    peer = %log_client,
+                    name = %log_name,
+                    ?query_type,
+                    upstream_table,
+                    "blocked upstream answer that maps a public name to a private address"
+                );
+                return error_response(request, ResponseCode::NXDomain);
+            }
+
+            if !state.limits.accepts(&response) {
+                warn!(
+                    peer = %log_client,
+                    name = %log_name,
+                    ?query_type,
+                    upstream_table,
+                    "upstream answer exceeds complexity limits"
+                );
+                return error_response(request, ResponseCode::ServFail);
+            }
+
             let ttl = state.cache.insert(cache_key, &mut response).await;
-            debug!(
-                %peer,
-                name = %query_name,
+            query_debug!(state,
+                peer = %log_client,
+                name = %log_name,
                 ?query_type,
                 upstream_table,
                 transport = ?upstream.as_ref().map(|upstream| &upstream.transport),
@@ -1115,8 +1695,8 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
         }
         Err(error) => {
             warn!(
-                %peer,
-                name = %query_name,
+                peer = %log_client,
+                name = %log_name,
                 ?query_type,
                 %error,
                 "upstream resolution failed"
@@ -1143,11 +1723,14 @@ async fn rewritten_response(
     client_dnssec_ok: bool,
 ) -> Message {
     let query_type = request.queries[0].query_type;
+    let log_client = state.query_log.client(peer);
+    let log_name_owned = request.queries[0].name.to_lowercase().to_ascii();
+    let log_name = state.query_log.name(&log_name_owned);
 
     if initial.cname.is_none() {
-        debug!(
-            %peer,
-            name = %request.queries[0].name,
+        query_debug!(state,
+            peer = %log_client,
+            name = %log_name,
             ?query_type,
             "answered from rewrite rule"
         );
@@ -1166,9 +1749,9 @@ async fn rewritten_response(
         let mut response = entry.message;
         decrement_ttls(&mut response, age);
         finalize_response(request, &mut response, state.dnssec);
-        debug!(
-            %peer,
-            name = %request.queries[0].name,
+        query_debug!(state,
+            peer = %log_client,
+            name = %log_name,
             ?query_type,
             age,
             negative = entry.negative,
@@ -1187,10 +1770,10 @@ async fn rewritten_response(
 
     loop {
         depth += 1;
-        if depth > MAX_REWRITE_DEPTH {
+        if depth > state.limits.max_rewrite_depth {
             warn!(
-                %peer,
-                name = %request.queries[0].name,
+                peer = %log_client,
+                name = %log_name,
                 "rewrite chain is too deep"
             );
             return error_response(request, ResponseCode::ServFail);
@@ -1207,8 +1790,8 @@ async fn rewritten_response(
             let label = current.to_ascii().to_ascii_lowercase();
             if !visited.insert(label) {
                 warn!(
-                    %peer,
-                    name = %request.queries[0].name,
+                    peer = %log_client,
+                    name = %log_name,
                     loop_at = %current,
                     "rewrite rule loop detected"
                 );
@@ -1225,9 +1808,9 @@ async fn rewritten_response(
     }
 
     if let Some(direct) = direct {
-        debug!(
-            %peer,
-            name = %request.queries[0].name,
+        query_debug!(state,
+            peer = %log_client,
+            name = %log_name,
             ?query_type,
             hops = chain.len(),
             "answered from rewrite rule chain"
@@ -1237,6 +1820,11 @@ async fn rewritten_response(
 
     let mut target_request = request.clone();
     target_request.queries[0].name = current.clone();
+
+    let Some(_upstream_guard) = state.upstream_limits.try_acquire(peer.ip()) else {
+        warn!(peer = %log_client, "upstream concurrency limit exceeded");
+        return error_response(request, ResponseCode::ServFail);
+    };
 
     match state
         .resolver
@@ -1265,20 +1853,42 @@ async fn rewritten_response(
             // The synthesized CNAME hops are unsigned.
             response.metadata.authentic_data = false;
 
-            if apply_null_answer_policy(request, &mut response, state.deny) {
-                debug!(
-                    %peer,
-                    name = %request.queries[0].name,
+            let locally_rewritten = apply_null_answer_policy(request, &mut response, state.deny);
+            if locally_rewritten {
+                query_debug!(state,
+                    peer = %log_client,
+                    name = %log_name,
                     target = %current,
                     deny = ?state.deny,
                     "rewrote null rewrite-target answer using deny policy"
                 );
             }
 
+            let target_name = current.to_ascii().to_ascii_lowercase();
+            if !locally_rewritten && blocks_rebinding(state, &target_name, &response) {
+                warn!(
+                    peer = %log_client,
+                    name = %log_name,
+                    target = %current,
+                    "blocked rewrite-target answer that maps a public name to a private address"
+                );
+                return error_response(request, ResponseCode::NXDomain);
+            }
+
+            if !state.limits.accepts(&response) {
+                warn!(
+                    peer = %log_client,
+                    name = %log_name,
+                    target = %current,
+                    "rewrite-target answer exceeds complexity limits"
+                );
+                return error_response(request, ResponseCode::ServFail);
+            }
+
             let ttl = state.cache.insert(cache_key.clone(), &mut response).await;
-            debug!(
-                %peer,
-                name = %request.queries[0].name,
+            query_debug!(state,
+                peer = %log_client,
+                name = %log_name,
                 ?query_type,
                 target = %current,
                 hops = chain.len(),
@@ -1294,8 +1904,8 @@ async fn rewritten_response(
         }
         Err(error) => {
             warn!(
-                %peer,
-                name = %request.queries[0].name,
+                peer = %log_client,
+                name = %log_name,
                 target = %current,
                 %error,
                 "rewrite target resolution failed"
@@ -1559,6 +2169,53 @@ fn deny_response(
 /// Detect answers that resolve only to `0.0.0.0` / `::` and replace them with
 /// the configured deny response.  Mixed or concrete answers pass through.
 /// Returns true when the response was transformed.
+fn blocks_rebinding(state: &AppState, name: &str, response: &Message) -> bool {
+    if !state.rebinding {
+        return false;
+    }
+    if state
+        .rebinding_exceptions
+        .iter()
+        .any(|pattern| crate::config::domain_matches(pattern, name))
+    {
+        return false;
+    }
+    response.answers.iter().any(|record| match &record.data {
+        RData::A(address) => is_rebinding_address(IpAddr::V4(address.0)),
+        RData::AAAA(address) => is_rebinding_address(IpAddr::V6(address.0)),
+        _ => false,
+    })
+}
+
+fn is_rebinding_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            // 0.0.0.0 is handled by the null-answer policy instead.
+            !address.is_unspecified()
+                && (address.is_private()
+                    || address.is_loopback()
+                    || address.is_link_local()
+                    || is_shared_ipv4(address))
+        }
+        IpAddr::V6(address) => {
+            !address.is_unspecified()
+                && (address.is_loopback()
+                    || address.is_unique_local()
+                    || address.is_unicast_link_local()
+                    || address
+                        .to_ipv4_mapped()
+                        .map(|mapped| is_rebinding_address(IpAddr::V4(mapped)))
+                        .unwrap_or(false))
+        }
+    }
+}
+
+fn is_shared_ipv4(address: std::net::Ipv4Addr) -> bool {
+    // 100.64.0.0/10, shared address space (RFC 6598).
+    let octets = address.octets();
+    octets[0] == 100 && (64..=127).contains(&octets[1])
+}
+
 fn apply_null_answer_policy(client: &Message, response: &mut Message, mode: DenyMode) -> bool {
     let query_type = client.queries[0].query_type;
     if !is_null_answer(response, query_type) {
@@ -1883,6 +2540,7 @@ mod tests {
         let limiter = RateLimiter::new(&crate::config::RateLimitConfig {
             qps: 1_000,
             burst: 2,
+            ..crate::config::RateLimitConfig::default()
         });
         let first: IpAddr = "192.0.2.1".parse().unwrap();
         let second: IpAddr = "192.0.2.2".parse().unwrap();
@@ -1925,6 +2583,156 @@ mod tests {
         let client: IpAddr = "192.0.2.1".parse().unwrap();
         for _ in 0..10_000 {
             assert!(limiter.try_acquire(client).is_some());
+        }
+    }
+
+    #[test]
+    fn rate_limiter_uses_global_fallback_without_clearing_buckets() {
+        let limiter = RateLimiter::new(&crate::config::RateLimitConfig {
+            qps: 1,
+            burst: 1,
+            max_clients: 2,
+            global_qps: 1,
+            global_burst: 1,
+        });
+        let first: IpAddr = "192.0.2.1".parse().unwrap();
+        let second: IpAddr = "192.0.2.2".parse().unwrap();
+        let third: IpAddr = "192.0.2.3".parse().unwrap();
+
+        assert!(limiter.allow(first));
+        assert!(limiter.allow(second));
+        // The per-client table is full, so the new client uses the global
+        // fallback bucket instead of evicting existing clients.
+        assert!(limiter.allow(third));
+        assert!(!limiter.allow(first));
+        assert!(!limiter.allow(third));
+    }
+
+    #[test]
+    fn rebinding_addresses_are_classified() {
+        for private in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "fc00::1",
+            "fe80::1",
+            "::1",
+            "::ffff:192.168.1.1",
+        ] {
+            assert!(
+                is_rebinding_address(private.parse().unwrap()),
+                "{private} should be private"
+            );
+        }
+        for public in ["0.0.0.0", "::", "1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(
+                !is_rebinding_address(public.parse().unwrap()),
+                "{public} should not be private"
+            );
+        }
+    }
+
+    #[test]
+    fn message_limits_bound_each_section() {
+        let limits = LimitsConfig::default();
+        let mut message = query("example.com.", RecordType::A);
+        assert!(limits.accepts(&message));
+
+        let strict = LimitsConfig {
+            max_answers: 0,
+            ..LimitsConfig::default()
+        };
+        message.add_answer(Record::from_rdata(
+            Name::from_ascii("example.com.").unwrap(),
+            60,
+            concrete_a(),
+        ));
+        assert!(!strict.accepts(&message));
+
+        let strict = LimitsConfig {
+            max_queries: 0,
+            ..LimitsConfig::default()
+        };
+        assert!(!strict.accepts(&query("example.com.", RecordType::A)));
+    }
+
+    #[tokio::test]
+    async fn malformed_tcp_dot_and_doq_frames_are_rejected() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&[0, 0]).await.unwrap();
+        assert!(read_tcp_message(&mut reader).await.unwrap().is_none());
+
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&[0]).await.unwrap();
+        drop(writer);
+        assert!(read_tcp_message(&mut reader).await.unwrap().is_none());
+
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&[0, 4, 1, 2]).await.unwrap();
+        drop(writer);
+        assert!(read_tcp_message(&mut reader).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn length_prefixed_tcp_dot_and_doq_frames_roundtrip() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&[0, 3, 1, 2, 3]).await.unwrap();
+        drop(writer);
+        assert_eq!(
+            read_tcp_message(&mut reader).await.unwrap(),
+            Some(vec![1, 2, 3])
+        );
+    }
+
+    #[test]
+    fn malformed_udp_messages_get_formerr_or_are_ignored() {
+        assert!(form_error(&[]).is_none());
+        assert!(form_error(&[0]).is_none());
+
+        let error = form_error(&[0x12, 0x34]).expect("an ID is enough to answer");
+        let message = Message::from_vec(&error).unwrap();
+        assert_eq!(message.metadata.id, 0x1234);
+        assert_eq!(message.metadata.response_code, ResponseCode::FormErr);
+
+        assert!(Message::from_vec(&[0u8; 3]).is_err());
+    }
+
+    #[test]
+    fn malformed_doh_parameters_are_rejected() {
+        assert_eq!(decode_doh_get_query(""), Some(Vec::new()));
+        assert!(decode_doh_get_query("***").is_none());
+        assert!(decode_doh_get_query("%%%").is_none());
+        assert!(decode_doh_get_query("AA").is_some());
+        assert!(percent_decode("%zz").contains('%'));
+    }
+
+    #[test]
+    fn upstream_limits_are_global_and_per_client() {
+        let limits = UpstreamLimits::new(2, 1);
+        let first: IpAddr = "192.0.2.1".parse().unwrap();
+        let second: IpAddr = "192.0.2.2".parse().unwrap();
+
+        let first_guard = limits.try_acquire(first).unwrap();
+        assert!(limits.try_acquire(first).is_none());
+        let second_guard = limits.try_acquire(second).unwrap();
+        // Global limit of two is now exhausted.
+        assert!(limits.try_acquire("192.0.2.3".parse().unwrap()).is_none());
+
+        drop(first_guard);
+        assert!(limits.try_acquire(first).is_some());
+        drop(second_guard);
+
+        let disabled = UpstreamLimits::new(0, 0);
+        let client: IpAddr = "192.0.2.1".parse().unwrap();
+        for _ in 0..1_000 {
+            assert!(disabled.try_acquire(client).is_some());
         }
     }
 }

@@ -23,10 +23,65 @@ const DEFAULT_DOQ_PORT: u16 = 853;
 const DEFAULT_DOH_PORT: u16 = 443;
 const DEFAULT_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
+const DEFAULT_RATE_LIMIT_MAX_CLIENTS: usize = 65_536;
+const DEFAULT_MAX_UPSTREAM_GLOBAL: usize = 1_024;
+const DEFAULT_MAX_UPSTREAM_PER_CLIENT: usize = 64;
+const DEFAULT_DOH_MAX_CONCURRENT_STREAMS: u32 = 100;
+const DEFAULT_DOH_REQUEST_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_DOH_CONNECTION_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_MAX_QUERIES: usize = 1;
+const DEFAULT_MAX_ANSWERS: usize = 1_024;
+const DEFAULT_MAX_AUTHORITIES: usize = 256;
+const DEFAULT_MAX_ADDITIONALS: usize = 256;
+const DEFAULT_MAX_RECORDS: usize = 2_048;
+const DEFAULT_MAX_REWRITE_DEPTH: usize = 8;
+
+/// Domains that are allowed to resolve to private addresses even when DNS
+/// rebinding protection is enabled.  These are the conventional private-use
+/// names and the reverse zones for RFC 1918/4193 space.
+pub const DEFAULT_REBINDING_EXCEPTIONS: &[&str] = &[
+    "home.arpa",
+    "local",
+    "localhost",
+    "lan",
+    "internal",
+    "intranet",
+    "private",
+    "corp",
+    "home",
+    "0.in-addr.arpa",
+    "10.in-addr.arpa",
+    "127.in-addr.arpa",
+    "168.192.in-addr.arpa",
+    "254.169.in-addr.arpa",
+    "255.in-addr.arpa",
+    "16.172.in-addr.arpa",
+    "17.172.in-addr.arpa",
+    "18.172.in-addr.arpa",
+    "19.172.in-addr.arpa",
+    "20.172.in-addr.arpa",
+    "21.172.in-addr.arpa",
+    "22.172.in-addr.arpa",
+    "23.172.in-addr.arpa",
+    "24.172.in-addr.arpa",
+    "25.172.in-addr.arpa",
+    "26.172.in-addr.arpa",
+    "27.172.in-addr.arpa",
+    "28.172.in-addr.arpa",
+    "29.172.in-addr.arpa",
+    "30.172.in-addr.arpa",
+    "31.172.in-addr.arpa",
+    "d.f.ip6.arpa",
+    "8.e.f.ip6.arpa",
+    "9.e.f.ip6.arpa",
+    "a.e.f.ip6.arpa",
+    "b.e.f.ip6.arpa",
+];
 
 /// Transport preference applied to every table unless it sets `order`.
-pub const DEFAULT_TRANSPORT_ORDER: [TransportKind; 5] = [
+pub const DEFAULT_TRANSPORT_ORDER: [TransportKind; 6] = [
     TransportKind::Doq,
+    TransportKind::Doh3,
     TransportKind::Dot,
     TransportKind::Doh,
     TransportKind::Ipv6,
@@ -77,6 +132,34 @@ impl Config {
         if self.server.rate_limit.qps == 0 && self.server.rate_limit.burst > 0 {
             bail!("[server.rate_limit] burst requires a non-zero qps");
         }
+        if self.server.rate_limit.max_clients == 0 {
+            bail!("[server.rate_limit] max_clients must be greater than zero");
+        }
+        if self.server.rate_limit.qps == 0
+            && (self.server.rate_limit.global_qps > 0 || self.server.rate_limit.global_burst > 0)
+        {
+            bail!("[server.rate_limit] global_qps/global_burst require a non-zero qps");
+        }
+        if self.server.limits.max_queries == 0
+            || self.server.limits.max_records == 0
+            || self.server.limits.max_rewrite_depth == 0
+        {
+            bail!("[server.limits] max_queries, max_records and max_rewrite_depth must be greater than zero");
+        }
+        if let Some(doh) = &self.server.doh {
+            if doh.request_timeout == 0 || doh.connection_timeout == 0 {
+                bail!(
+                    "[server.doh] request_timeout and connection_timeout must be greater than zero"
+                );
+            }
+        }
+        if self.dns.max_upstream_global > 0 && self.dns.max_upstream_per_client == 0 {
+            bail!("[dns] max_upstream_per_client must be greater than zero when max_upstream_global is set");
+        }
+        for domain in &self.dns.rebinding_exceptions {
+            normalize_domain(domain)
+                .with_context(|| format!("invalid [dns] rebinding_exceptions entry {domain:?}"))?;
+        }
         if let DenyMode::Ip {
             ipv4: None,
             ipv6: None,
@@ -94,13 +177,17 @@ impl Config {
                 .context("invalid [server.doq] QUIC configuration")?;
         }
         if let Some(doh) = &self.server.doh {
-            if !doh.path.starts_with('/') {
-                bail!("[server.doh] path must start with '/'");
-            }
-            if doh.path.contains(['?', '#']) || doh.path.chars().any(char::is_whitespace) {
-                bail!("[server.doh] path must not contain whitespace, '?' or '#'");
-            }
+            validate_http_path("doh", &doh.path)?;
             validate_tls_listener("doh", doh.port, &doh.cert, &doh.key)?;
+        }
+        if let Some(doh3) = &self.server.doh3 {
+            if doh3.request_timeout == 0 || doh3.connection_timeout == 0 {
+                bail!("[server.doh3] request_timeout and connection_timeout must be greater than zero");
+            }
+            validate_http_path("doh3", &doh3.path)?;
+            validate_tls_listener("doh3", doh3.port, &doh3.cert, &doh3.key)?;
+            crate::tls::load_h3_server_config(&doh3.cert, &doh3.key, doh3.max_concurrent_streams)
+                .context("invalid [server.doh3] QUIC configuration")?;
         }
 
         // Building the upstreams validates every table and domain pattern.
@@ -116,13 +203,15 @@ impl Config {
         let upstreams = self.dns.build_upstreams().unwrap_or_default();
         let mut out = String::new();
         out.push_str(&format!(
-            "server: {:?}:{} control={:?} rate_limit={}qps/{}burst max_connections_per_ip={}\n",
+            "server: {:?}:{} control={:?} rate_limit={}qps/{}burst max_connections_per_ip={} access_allow={} access_deny={}\n",
             self.server.address,
             self.server.port,
             self.server.control,
             self.server.rate_limit.qps,
             self.server.rate_limit.effective_burst(),
-            self.server.max_connections_per_ip
+            self.server.max_connections_per_ip,
+            self.server.access.allow.len(),
+            self.server.access.deny.len()
         ));
         if let Some(dot) = &self.server.dot {
             out.push_str(&format!(
@@ -146,18 +235,29 @@ impl Config {
                 doh.path
             ));
         }
+        if let Some(doh3) = &self.server.doh3 {
+            out.push_str(&format!(
+                "doh3: {:?}:{}{}\n",
+                doh3.listen_addresses(&self.server),
+                doh3.port,
+                doh3.path
+            ));
+        }
         out.push_str(&format!(
             "cache: ttl={}s nx={}s persistent={:?} temporary={:?}\n",
             self.cache.ttl, self.cache.nx, self.cache.persistent, self.cache.temporary
         ));
         out.push_str(&format!(
-            "dns: priority={:?} dnssec={:?} deny={:?} timeout={}s hosts={:?} rules={:?}\n",
+            "dns: priority={:?} dnssec={:?} deny={:?} timeout={}s hosts={:?} rules={:?} rebinding={} upstream_global={} upstream_per_client={}\n",
             self.dns.priority,
             self.dns.dnssec,
             self.dns.deny,
             self.dns.timeout,
             self.dns.hosts,
-            self.dns.rules
+            self.dns.rules,
+            self.dns.rebinding,
+            self.dns.max_upstream_global,
+            self.dns.max_upstream_per_client
         ));
         for (idx, upstream) in upstreams.iter().enumerate() {
             out.push_str(&format!(
@@ -210,6 +310,174 @@ impl CacheConfig {
     }
 }
 
+/// One IPv4 or IPv6 network in CIDR form.  A bare address is treated as a
+/// single-host network (`/32` or `/128`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpNet {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl IpNet {
+    pub fn contains(&self, address: IpAddr) -> bool {
+        match (self.network, address) {
+            (IpAddr::V4(network), IpAddr::V4(address)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - u32::from(self.prefix))
+                };
+                (u32::from(network) & mask) == (u32::from(address) & mask)
+            }
+            (IpAddr::V6(network), IpAddr::V6(address)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - u32::from(self.prefix))
+                };
+                (u128::from(network) & mask) == (u128::from(address) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl FromStr for IpNet {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let value = value.trim();
+        let (address, prefix) = match value.split_once('/') {
+            Some((address, prefix)) => (
+                address,
+                Some(prefix.parse::<u8>().context("invalid CIDR prefix length")?),
+            ),
+            None => (value, None),
+        };
+        let network: IpAddr = address
+            .parse()
+            .with_context(|| format!("invalid IP address in CIDR {value:?}"))?;
+        let prefix = prefix.unwrap_or(if network.is_ipv4() { 32 } else { 128 });
+        let maximum = if network.is_ipv4() { 32 } else { 128 };
+        if prefix > maximum {
+            bail!("CIDR prefix /{prefix} is too long for {network}");
+        }
+        Ok(Self { network, prefix })
+    }
+}
+
+impl<'de> Deserialize<'de> for IpNet {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        value.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// `[server.access]` — client address filtering.  `deny` wins over `allow`;
+/// an empty `allow` list permits every address that is not denied.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccessConfig {
+    pub allow: Vec<IpNet>,
+    pub deny: Vec<IpNet>,
+}
+
+impl AccessConfig {
+    pub fn allows(&self, address: IpAddr) -> bool {
+        // Dual-stack listeners report IPv4 peers as IPv4-mapped IPv6
+        // addresses; match those against IPv4 CIDRs as the user expects.
+        let address = address.to_canonical();
+        if self.deny.iter().any(|network| network.contains(address)) {
+            return false;
+        }
+        self.allow.is_empty() || self.allow.iter().any(|network| network.contains(address))
+    }
+}
+
+/// `[server.limits]` — bounds applied while parsing and processing DNS
+/// messages.  They limit work per message rather than total memory.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitsConfig {
+    pub max_queries: usize,
+    pub max_answers: usize,
+    pub max_authorities: usize,
+    pub max_additionals: usize,
+    pub max_records: usize,
+    pub max_rewrite_depth: usize,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_queries: DEFAULT_MAX_QUERIES,
+            max_answers: DEFAULT_MAX_ANSWERS,
+            max_authorities: DEFAULT_MAX_AUTHORITIES,
+            max_additionals: DEFAULT_MAX_ADDITIONALS,
+            max_records: DEFAULT_MAX_RECORDS,
+            max_rewrite_depth: DEFAULT_MAX_REWRITE_DEPTH,
+        }
+    }
+}
+
+impl LimitsConfig {
+    /// True when every section of `message` is within the configured bounds.
+    pub fn accepts(&self, message: &hickory_proto::op::Message) -> bool {
+        message.queries.len() <= self.max_queries
+            && message.answers.len() <= self.max_answers
+            && message.authorities.len() <= self.max_authorities
+            && message.additionals.len() <= self.max_additionals
+            && message.queries.len()
+                + message.answers.len()
+                + message.authorities.len()
+                + message.additionals.len()
+                <= self.max_records
+    }
+}
+
+/// `[server.query_log]` — privacy controls for per-query log lines.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QueryLogConfig {
+    /// Set to false to suppress per-query log lines entirely.
+    pub enabled: bool,
+    /// Set to false to replace client addresses with `<redacted>`.
+    pub client_ips: bool,
+    /// Set to false to replace query names with `<redacted>`.
+    pub query_names: bool,
+}
+
+impl Default for QueryLogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            client_ips: true,
+            query_names: true,
+        }
+    }
+}
+
+impl QueryLogConfig {
+    pub fn client(&self, peer: std::net::SocketAddr) -> String {
+        if self.enabled && self.client_ips {
+            peer.to_string()
+        } else {
+            "<redacted>".to_string()
+        }
+    }
+
+    pub fn name<'a>(&self, name: &'a str) -> &'a str {
+        if self.enabled && self.query_names {
+            name
+        } else {
+            "<redacted>"
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
@@ -222,12 +490,20 @@ pub struct ServerConfig {
     /// Maximum simultaneous TCP/DoT/DoH/DoQ connections per client IP.
     /// Zero disables the per-IP limit.
     pub max_connections_per_ip: usize,
+    /// Client address allowlist/denylist.
+    pub access: AccessConfig,
+    /// DNS message complexity limits.
+    pub limits: LimitsConfig,
+    /// Per-query logging privacy controls.
+    pub query_log: QueryLogConfig,
     /// Optional DNS-over-TLS listener (RFC 7858).
     pub dot: Option<DotConfig>,
     /// Optional DNS-over-QUIC listener (RFC 9250).
     pub doq: Option<DoqConfig>,
     /// Optional DNS-over-HTTPS listener (RFC 8484).
     pub doh: Option<DohConfig>,
+    /// Optional DNS-over-HTTPS/3 listener (RFC 9114).
+    pub doh3: Option<Doh3Config>,
 }
 
 impl Default for ServerConfig {
@@ -241,15 +517,19 @@ impl Default for ServerConfig {
             control: None,
             rate_limit: RateLimitConfig::default(),
             max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
+            access: AccessConfig::default(),
+            limits: LimitsConfig::default(),
+            query_log: QueryLogConfig::default(),
             dot: None,
             doq: None,
             doh: None,
+            doh3: None,
         }
     }
 }
 
 /// `[server.rate_limit]` — token bucket applied to each client IP.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RateLimitConfig {
     /// Sustained queries per second allowed per client IP.  Zero disables
@@ -257,6 +537,25 @@ pub struct RateLimitConfig {
     pub qps: u32,
     /// Maximum burst size.  Zero means "same as `qps`".
     pub burst: u32,
+    /// Maximum number of per-client buckets retained.  New clients beyond
+    /// this bound use the shared global fallback bucket.
+    pub max_clients: usize,
+    /// Rate for the shared fallback bucket.  Zero reuses `qps`.
+    pub global_qps: u32,
+    /// Burst for the shared fallback bucket.  Zero reuses its qps value.
+    pub global_burst: u32,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            qps: 0,
+            burst: 0,
+            max_clients: DEFAULT_RATE_LIMIT_MAX_CLIENTS,
+            global_qps: 0,
+            global_burst: 0,
+        }
+    }
 }
 
 impl RateLimitConfig {
@@ -269,6 +568,22 @@ impl RateLimitConfig {
             self.qps
         } else {
             self.burst
+        }
+    }
+
+    pub fn effective_global_qps(&self) -> u32 {
+        if self.global_qps == 0 {
+            self.qps
+        } else {
+            self.global_qps
+        }
+    }
+
+    pub fn effective_global_burst(&self) -> u32 {
+        if self.global_burst == 0 {
+            self.effective_global_qps()
+        } else {
+            self.global_burst
         }
     }
 }
@@ -354,6 +669,13 @@ pub struct DohConfig {
     pub cert: PathBuf,
     /// PEM private key (PKCS#8, PKCS#1 or SEC1).
     pub key: PathBuf,
+    /// Maximum concurrent HTTP/2 streams per connection.  Zero leaves the
+    /// protocol default and is not recommended for public listeners.
+    pub max_concurrent_streams: u32,
+    /// Maximum time, in seconds, to read and answer one HTTP request.
+    pub request_timeout: u64,
+    /// Maximum lifetime, in seconds, of one DoH connection.
+    pub connection_timeout: u64,
 }
 
 impl Default for DohConfig {
@@ -364,6 +686,9 @@ impl Default for DohConfig {
             path: "/dns-query".to_string(),
             cert: PathBuf::new(),
             key: PathBuf::new(),
+            max_concurrent_streams: DEFAULT_DOH_MAX_CONCURRENT_STREAMS,
+            request_timeout: DEFAULT_DOH_REQUEST_TIMEOUT_SECS,
+            connection_timeout: DEFAULT_DOH_CONNECTION_TIMEOUT_SECS,
         }
     }
 }
@@ -376,6 +701,63 @@ impl DohConfig {
             &self.address
         }
     }
+}
+
+/// `[server.doh3]` — DNS over HTTPS/3 (HTTP/3 over QUIC).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Doh3Config {
+    /// Addresses to listen on; defaults to `[server] address`.
+    pub address: Vec<IpAddr>,
+    pub port: u16,
+    /// URL path answered with DNS messages, for example `/dns-query`.
+    pub path: String,
+    /// PEM certificate chain, leaf certificate first.
+    pub cert: PathBuf,
+    /// PEM private key (PKCS#8, PKCS#1 or SEC1).
+    pub key: PathBuf,
+    /// Maximum concurrent bidirectional QUIC streams per connection.  Zero
+    /// keeps the QUIC default.
+    pub max_concurrent_streams: u32,
+    /// Maximum time, in seconds, to read and answer one HTTP/3 request.
+    pub request_timeout: u64,
+    /// Maximum lifetime, in seconds, of one HTTP/3 connection.
+    pub connection_timeout: u64,
+}
+
+impl Default for Doh3Config {
+    fn default() -> Self {
+        Self {
+            address: Vec::new(),
+            port: DEFAULT_DOH_PORT,
+            path: "/dns-query".to_string(),
+            cert: PathBuf::new(),
+            key: PathBuf::new(),
+            max_concurrent_streams: DEFAULT_DOH_MAX_CONCURRENT_STREAMS,
+            request_timeout: DEFAULT_DOH_REQUEST_TIMEOUT_SECS,
+            connection_timeout: DEFAULT_DOH_CONNECTION_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl Doh3Config {
+    pub fn listen_addresses<'a>(&'a self, server: &'a ServerConfig) -> &'a [IpAddr] {
+        if self.address.is_empty() {
+            &server.address
+        } else {
+            &self.address
+        }
+    }
+}
+
+fn validate_http_path(name: &str, path: &str) -> Result<()> {
+    if !path.starts_with('/') {
+        bail!("[server.{name}] path must start with '/'");
+    }
+    if path.contains(['?', '#']) || path.chars().any(char::is_whitespace) {
+        bail!("[server.{name}] path must not contain whitespace, '?' or '#'");
+    }
+    Ok(())
 }
 
 fn validate_tls_listener(name: &str, port: u16, cert: &Path, key: &Path) -> Result<()> {
@@ -404,6 +786,16 @@ pub struct DnsConfig {
     pub deny: DenyMode,
     /// Timeout for a single upstream attempt, in seconds.
     pub timeout: u64,
+    /// Maximum number of simultaneous upstream resolutions across all clients.
+    /// Zero disables the global limit.
+    pub max_upstream_global: usize,
+    /// Maximum number of simultaneous upstream resolutions per client IP.
+    /// Zero disables the per-client limit.
+    pub max_upstream_per_client: usize,
+    /// Reject upstream answers that point public names at private addresses.
+    pub rebinding: bool,
+    /// Names (and their subdomains) that may resolve to private addresses.
+    pub rebinding_exceptions: Vec<String>,
 
     /// `[dns.1]`, `[dns.2]`, ... tables.
     #[serde(flatten)]
@@ -419,6 +811,13 @@ impl Default for DnsConfig {
             rules: Vec::new(),
             deny: DenyMode::Nx,
             timeout: DEFAULT_TIMEOUT_SECS,
+            max_upstream_global: DEFAULT_MAX_UPSTREAM_GLOBAL,
+            max_upstream_per_client: DEFAULT_MAX_UPSTREAM_PER_CLIENT,
+            rebinding: true,
+            rebinding_exceptions: DEFAULT_REBINDING_EXCEPTIONS
+                .iter()
+                .map(|domain| (*domain).to_string())
+                .collect(),
             upstreams: BTreeMap::new(),
         }
     }
@@ -491,6 +890,13 @@ impl DnsConfig {
             }
             if let Some(spec) = &upstream.doh {
                 endpoints.doh = Some(spec.url_with_port(upstream.port)?);
+            }
+            if let Some(spec) = &upstream.doh3 {
+                let url = spec.url_with_port(upstream.port)?;
+                if url.scheme() != "https" {
+                    bail!("[dns.{name}] doh3 URL must use https");
+                }
+                endpoints.doh3 = Some(url);
             }
 
             if endpoints.is_empty() {
@@ -568,6 +974,18 @@ impl DnsConfig {
                             });
                         }
                     }
+                    TransportKind::Doh3 => {
+                        if let Some(url) = &endpoints.doh3 {
+                            result.push(Upstream {
+                                transport: Transport::Doh3 {
+                                    url: url.clone(),
+                                    hints: hints.clone(),
+                                },
+                                domains: domains.clone(),
+                                table: name.clone(),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -585,6 +1003,7 @@ struct TableEndpoints {
     dot: Option<(String, u16)>,
     doq: Option<(String, u16)>,
     doh: Option<Url>,
+    doh3: Option<Url>,
 }
 
 impl TableEndpoints {
@@ -594,6 +1013,7 @@ impl TableEndpoints {
             && self.dot.is_none()
             && self.doq.is_none()
             && self.doh.is_none()
+            && self.doh3.is_none()
     }
 }
 
@@ -657,8 +1077,11 @@ pub enum DnssecMode {
     Off,
     /// Request DNSSEC when the client asks for it and pass the result through.
     Allow,
-    /// Always request DNSSEC and require the upstream to have validated the answer.
+    /// Always request DNSSEC and validate answers locally.  A client can
+    /// bypass local validation by setting the CD bit.
     Enforce,
+    /// Like `enforce`, but the client CD bit never bypasses validation.
+    Strict,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -734,6 +1157,8 @@ pub struct UpstreamConfig {
     pub doq: Option<DotSpec>,
     #[serde(default)]
     pub doh: Option<DohSpec>,
+    #[serde(default)]
+    pub doh3: Option<DohSpec>,
     /// Transport preference for this table, e.g. `[ "doq", "dot", "doh", "ipv6", "ipv4" ]`.
     /// Transports that are configured but not listed are appended afterwards.
     #[serde(default)]
@@ -755,6 +1180,7 @@ pub enum TransportKind {
     Dot,
     Doq,
     Doh,
+    Doh3,
 }
 
 impl std::fmt::Display for TransportKind {
@@ -765,6 +1191,7 @@ impl std::fmt::Display for TransportKind {
             TransportKind::Dot => "dot",
             TransportKind::Doq => "doq",
             TransportKind::Doh => "doh",
+            TransportKind::Doh3 => "doh3",
         };
         f.write_str(name)
     }
@@ -911,6 +1338,8 @@ pub enum Transport {
     },
     /// DNS over HTTPS (RFC 8484), POST with `application/dns-message`.
     Doh { url: Url, hints: Vec<IpAddr> },
+    /// DNS over HTTPS/3 (RFC 9114), POST with `application/dns-message`.
+    Doh3 { url: Url, hints: Vec<IpAddr> },
 }
 
 impl std::fmt::Debug for Transport {
@@ -931,6 +1360,11 @@ impl std::fmt::Debug for Transport {
                 .finish(),
             Transport::Doh { url, hints } => f
                 .debug_struct("Doh")
+                .field("url", &url.as_str())
+                .field("hints", hints)
+                .finish(),
+            Transport::Doh3 { url, hints } => f
+                .debug_struct("Doh3")
                 .field("url", &url.as_str())
                 .field("hints", hints)
                 .finish(),
@@ -1041,6 +1475,7 @@ mod tests {
                 Transport::Dot { host, port, .. } => format!("dot:{host}:{port}"),
                 Transport::Doq { host, port, .. } => format!("doq:{host}:{port}"),
                 Transport::Doh { url, .. } => format!("doh:{url}"),
+                Transport::Doh3 { url, .. } => format!("doh3:{url}"),
             })
             .collect()
     }
@@ -1403,5 +1838,194 @@ ipv4 = [ "1.1.1.1" ]
         )
         .unwrap();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn parses_and_matches_cidr_networks() {
+        let v4: IpNet = "192.0.2.0/24".parse().unwrap();
+        assert!(v4.contains("192.0.2.1".parse().unwrap()));
+        assert!(!v4.contains("192.0.3.1".parse().unwrap()));
+        assert!(
+            (!"192.0.2.1"
+                .parse::<IpNet>()
+                .unwrap()
+                .contains("192.0.2.2".parse().unwrap()))
+        );
+
+        let v6: IpNet = "2001:db8::/32".parse().unwrap();
+        assert!(v6.contains("2001:db8::1".parse().unwrap()));
+        assert!(!v6.contains("2001:db9::1".parse().unwrap()));
+        assert!("10.0.0.0/33".parse::<IpNet>().is_err());
+        assert!("2001:db8::/129".parse::<IpNet>().is_err());
+    }
+
+    #[test]
+    fn access_lists_deny_before_allow() {
+        let config: AccessConfig = toml::from_str(
+            r#"
+allow = [ "10.0.0.0/8", "2001:db8::/32", "127.0.0.1" ]
+deny = [ "10.9.0.0/16" ]
+"#,
+        )
+        .unwrap();
+
+        assert!(config.allows("10.1.2.3".parse().unwrap()));
+        assert!(!config.allows("10.9.2.3".parse().unwrap()));
+        assert!(config.allows("2001:db8::1".parse().unwrap()));
+        assert!(!config.allows("2001:db9::1".parse().unwrap()));
+        assert!(config.allows("127.0.0.1".parse().unwrap()));
+        // IPv4-mapped IPv6 peers match IPv4 entries.
+        assert!(config.allows("::ffff:10.1.2.3".parse().unwrap()));
+
+        let open: AccessConfig = toml::from_str("deny = [ \"192.0.2.0/24\" ]").unwrap();
+        assert!(open.allows("198.51.100.1".parse().unwrap()));
+        assert!(!open.allows("192.0.2.5".parse().unwrap()));
+    }
+
+    #[test]
+    fn parses_strict_dnssec_and_rebinding_defaults() {
+        let config: Config = toml::from_str(
+            r#"
+[dns]
+dnssec = "strict"
+
+[dns.1]
+ipv4 = [ "1.1.1.1" ]
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.dns.dnssec, DnssecMode::Strict);
+        assert!(config.dns.rebinding);
+        assert!(config
+            .dns
+            .rebinding_exceptions
+            .iter()
+            .any(|domain| domain == "home.arpa"));
+        assert!(config.validate().is_ok());
+
+        let config: Config = toml::from_str(
+            r#"
+[dns]
+rebinding = true
+rebinding_exceptions = [ "corp.example" ]
+
+[dns.1]
+ipv4 = [ "1.1.1.1" ]
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.dns.rebinding_exceptions, vec!["corp.example"]);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn validates_global_rate_limit_and_upstream_limits() {
+        let config: Config = toml::from_str(
+            r#"
+[server.rate_limit]
+qps = 10
+global_qps = 1
+global_burst = 2
+max_clients = 128
+
+[dns]
+max_upstream_global = 10
+max_upstream_per_client = 2
+
+[dns.1]
+ipv4 = [ "1.1.1.1" ]
+"#,
+        )
+        .unwrap();
+        assert!(config.validate().is_ok());
+        assert_eq!(config.server.rate_limit.effective_global_qps(), 1);
+        assert_eq!(config.server.rate_limit.effective_global_burst(), 2);
+
+        let config: Config = toml::from_str(
+            r#"
+[server.rate_limit]
+global_qps = 10
+
+[dns.1]
+ipv4 = [ "1.1.1.1" ]
+"#,
+        )
+        .unwrap();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn query_log_privacy_controls_redact_fields() {
+        let peer = "192.0.2.1:5300".parse().unwrap();
+        let full = QueryLogConfig::default();
+        assert_eq!(full.client(peer), "192.0.2.1:5300");
+        assert_eq!(full.name("example.com."), "example.com.");
+
+        let redacted = QueryLogConfig {
+            enabled: true,
+            client_ips: false,
+            query_names: false,
+        };
+        assert_eq!(redacted.client(peer), "<redacted>");
+        assert_eq!(redacted.name("example.com."), "<redacted>");
+
+        let disabled = QueryLogConfig {
+            enabled: false,
+            ..QueryLogConfig::default()
+        };
+        assert_eq!(disabled.client(peer), "<redacted>");
+        assert_eq!(disabled.name("example.com."), "<redacted>");
+    }
+
+    #[test]
+    fn parses_doh3_upstreams() {
+        let upstreams = parse(
+            r#"
+["1"]
+doh3 = "https://dns.google/dns-query"
+ipv4 = [ "8.8.8.8" ]
+"#,
+        )
+        .build_upstreams()
+        .unwrap();
+        assert_eq!(
+            describe(&upstreams),
+            vec![
+                "doh3:https://dns.google/dns-query".to_string(),
+                "ipv4:8.8.8.8:53".to_string(),
+            ]
+        );
+
+        let dns = parse(
+            r#"
+["1"]
+doh3 = "http://dns.google/dns-query"
+"#,
+        );
+        assert!(dns.build_upstreams().is_err());
+    }
+
+    #[test]
+    fn parses_doh3_listener_defaults() {
+        let config: Config = toml::from_str(
+            r#"
+[server.doh3]
+cert = "/tmp/cert.pem"
+key = "/tmp/key.pem"
+
+[dns.1]
+ipv4 = [ "1.1.1.1" ]
+"#,
+        )
+        .unwrap();
+        let doh3 = config.server.doh3.as_ref().unwrap();
+        assert_eq!(doh3.port, DEFAULT_DOH_PORT);
+        assert_eq!(doh3.path, "/dns-query");
+        assert_eq!(
+            doh3.max_concurrent_streams,
+            DEFAULT_DOH_MAX_CONCURRENT_STREAMS
+        );
+        assert_eq!(doh3.request_timeout, DEFAULT_DOH_REQUEST_TIMEOUT_SECS);
+        assert_eq!(doh3.connection_timeout, DEFAULT_DOH_CONNECTION_TIMEOUT_SECS);
     }
 }

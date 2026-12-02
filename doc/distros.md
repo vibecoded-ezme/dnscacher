@@ -109,8 +109,8 @@ assembles a binary package without requiring debhelper or dpkg development
 tools (it uses `ar`, `tar` and `md5sum`):
 
 ```sh
-./packaging/debian/build-deb.sh        # target/debian/dnscacher_0.4.0_<arch>.deb
-sudo apt install ./target/debian/dnscacher_0.4.0_amd64.deb
+./packaging/debian/build-deb.sh        # target/debian/dnscacher_0.5.0_<arch>.deb
+sudo apt install ./target/debian/dnscacher_0.5.0_amd64.deb
 sudo systemctl enable --now dnscacher
 ```
 
@@ -136,7 +136,7 @@ This needs `build-essential`, `debhelper` and a Rust toolchain (`cargo`,
 ```sh
 sudo dnf install rpm-build file
 ./packaging/rpm/build-rpm.sh
-sudo dnf install target/rpm/RPMS/*/dnscacher-0.4.0-*.rpm
+sudo dnf install target/rpm/RPMS/*/dnscacher-0.5.0-*.rpm
 sudo systemctl enable --now dnscacher
 ```
 
@@ -170,8 +170,8 @@ that builds installable `.apk` packages from the current tree:
 
 ```sh
 ./packaging/alpine/build-apk.sh
-sudo apk add --allow-untrusted target/alpine/dnscacher-0.4.0-r0.apk \
-    target/alpine/dnscacher-openrc-0.4.0-r0.apk
+sudo apk add --allow-untrusted target/alpine/dnscacher-0.5.0-r0.apk \
+    target/alpine/dnscacher-openrc-0.5.0-r0.apk
 sudo rc-update add dnscacher default
 sudo rc-service dnscacher start
 ```
@@ -195,7 +195,7 @@ run as a normal user.  Set `APK=/path/to/apk.static` to use a local apk-tools 3
 binary, `--skip-build` to reuse an existing binary, and `--release N` to set the
 Alpine `pkgrel`.
 
-For a native build with the APKBUILD, publish a `v0.4.0` tag (or place the
+For a native build with the APKBUILD, publish a `v0.5.0` tag (or place the
 source tarball in `$SRCDEST`), then run `abuild checksum` and `abuild -r` from
 `packaging/alpine`.
 
@@ -267,9 +267,9 @@ Install the main package first, then the service package:
 
 ```sh
 ./packaging/arch/build-local.sh -f      # build the dnscacher package
-sudo pacman -U target/archpkg/dnscacher-0.4.0-*.pkg.tar.zst
+sudo pacman -U target/archpkg/dnscacher-0.5.0-*.pkg.tar.zst
 ./packaging/artix-s6/build-local.sh -f  # build the service package
-sudo pacman -U target/artix-s6pkg/dnscacher-s6-0.4.0-*.pkg.tar.zst
+sudo pacman -U target/artix-s6pkg/dnscacher-s6-0.5.0-*.pkg.tar.zst
 ```
 
 The service package installs the two definitions into `/etc/s6/sv` and does not
@@ -328,9 +328,9 @@ Build and install the main package, then the OpenRC service package:
 
 ```sh
 ./packaging/arch/build-local.sh -f
-sudo pacman -U target/archpkg/dnscacher-0.4.0-*.pkg.tar.zst
+sudo pacman -U target/archpkg/dnscacher-0.5.0-*.pkg.tar.zst
 ./packaging/artix-openrc/build-local.sh -f
-sudo pacman -U target/artix-openrcpkg/dnscacher-openrc-0.4.0-*.pkg.tar.zst
+sudo pacman -U target/artix-openrcpkg/dnscacher-openrc-0.5.0-*.pkg.tar.zst
 ```
 
 The service files are `/etc/init.d/dnscacher` and `/etc/conf.d/dnscacher`.
@@ -352,9 +352,9 @@ Build and install the main package, then the dinit service package:
 
 ```sh
 ./packaging/arch/build-local.sh -f
-sudo pacman -U target/archpkg/dnscacher-0.4.0-*.pkg.tar.zst
+sudo pacman -U target/archpkg/dnscacher-0.5.0-*.pkg.tar.zst
 ./packaging/artix-dinit/build-local.sh -f
-sudo pacman -U target/artix-dinitpkg/dnscacher-dinit-0.4.0-*.pkg.tar.zst
+sudo pacman -U target/artix-dinitpkg/dnscacher-dinit-0.5.0-*.pkg.tar.zst
 ```
 
 The service definition is `/etc/dinit.d/dnscacher`; it runs
@@ -375,9 +375,9 @@ Build and install the main package, then the runit service package:
 
 ```sh
 ./packaging/arch/build-local.sh -f
-sudo pacman -U target/archpkg/dnscacher-0.4.0-*.pkg.tar.zst
+sudo pacman -U target/archpkg/dnscacher-0.5.0-*.pkg.tar.zst
 ./packaging/artix-runit/build-local.sh -f
-sudo pacman -U target/artix-runitpkg/dnscacher-runit-0.4.0-*.pkg.tar.zst
+sudo pacman -U target/artix-runitpkg/dnscacher-runit-0.5.0-*.pkg.tar.zst
 ```
 
 The service directory is `/etc/runit/sv/dnscacher` with `run` and `log/run`.

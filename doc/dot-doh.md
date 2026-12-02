@@ -1,12 +1,13 @@
-# DNS over TLS, DNS over QUIC and DNS over HTTPS
+# DNS over TLS, DNS over QUIC, DNS over HTTPS and DNS over HTTPS/3
 
 [Back to README](../README.md)
 
-## Serving DoT, DoQ and DoH
+## Serving DoT, DoQ, DoH and DoH3
 
-The DoT, DoQ and DoH listeners are optional and disabled by default.  They share
-the cache, hosts files, rewrite rules, DNSSEC policy and upstreams with the
-plain server, so a name cached over UDP is also served over TLS, QUIC and HTTPS.
+The DoT, DoQ, DoH and DoH3 listeners are optional and disabled by default.  They
+share the cache, hosts files, rewrite rules, DNSSEC policy and upstreams with the
+plain server, so a name cached over UDP is also served over TLS, QUIC and HTTPS
+(HTTP/2 or HTTP/3).
 
 ```toml
 [server]
@@ -34,6 +35,20 @@ port = 443                    # default 443
 path = "/dns-query"           # default /dns-query
 cert = "/etc/dnscacher/tls/cert.pem"
 key = "/etc/dnscacher/tls/key.pem"
+max_concurrent_streams = 100  # HTTP/2 streams per connection; 0 = protocol default
+request_timeout = 10          # seconds for one request, including its body
+connection_timeout = 300      # maximum lifetime of one DoH connection
+
+# DNS over HTTPS/3 (HTTP/3 over QUIC).  This is UDP port 443, so it can share
+# the port number with DoH.
+[server.doh3]
+port = 443                    # default 443
+path = "/dns-query"           # default /dns-query
+cert = "/etc/dnscacher/tls/cert.pem"
+key = "/etc/dnscacher/tls/key.pem"
+max_concurrent_streams = 100  # QUIC bidirectional streams per connection
+request_timeout = 10          # seconds for one HTTP/3 request
+connection_timeout = 300      # maximum lifetime of one HTTP/3 connection
 ```
 
 - `cert` is a PEM certificate chain, leaf certificate first.  `key` may be a
@@ -44,7 +59,15 @@ key = "/etc/dnscacher/tls/key.pem"
 - DoH answers only the configured path.  It accepts `POST` with
   `Content-Type: application/dns-message` and `GET` with a base64url `?dns=`
   parameter (padding optional), over HTTP/2 or HTTP/1.1; `h2` is preferred via
-  ALPN.  Request bodies are limited to 65535 bytes.
+  ALPN.  Request bodies are limited to 65535 bytes.  HTTP/1 header reads and
+  complete requests are bounded by `request_timeout`, a connection lives at
+  most `connection_timeout` seconds, and `max_concurrent_streams` caps HTTP/2
+  streams per connection.
+- DoH3 is HTTP/3 over QUIC with the `h3` ALPN token.  It accepts POST with
+  `Content-Type: application/dns-message` and GET with a base64url `?dns=`
+  parameter, on the configured path.  Bodies are limited to 65535 bytes and
+  each HTTP/3 stream carries exactly one request.  Connections are pooled by
+  upstream clients.
 - DoT speaks standard two-byte length-prefixed DNS over TLS 1.2/1.3.  Idle
   DoT connections close after five minutes; plain TCP closes after 30 seconds.
   DoQ connections use a 300-second idle timeout and each stream has a 30-second
@@ -101,8 +124,9 @@ SSL_CERT_FILE=/etc/dnscacher/tls/cert.pem \
 so a listener on 8443 needs `curl` or `kdig`.  `dig` has no DoH support; use
 `dog -H`, `kdig +https`, or a browser with a custom DoH URL.
 
-`dog` does not speak DoQ.  Use a DoQ-capable client such as `kdig`, or point
-another dnscacher instance at this server:
+`dog` does not speak DoQ or DoH3.  Use a DoQ-capable client such as `kdig`,
+`curl --http3-only` for DoH3, or point another dnscacher instance at this
+server:
 
 ```sh
 # kdig from Knot DNS supports DoQ.
@@ -118,6 +142,10 @@ doq = "dns.example.com"
 # Or point at a local DoQ listener on a non-default port.
 [dns.2]
 doq = { host = "localhost", port = 8853 }
+
+# DoH3 upstream.  The URL must use https; the default port is 443.
+[dns.3]
+doh3 = "https://dns.example.com/dns-query"
 ```
 
 DoQ uses UDP 853 by default, as required by RFC 9250.  A few providers
@@ -137,4 +165,9 @@ curl --http2 --cacert /etc/dnscacher/tls/cert.pem \
 # DoH GET (base64url-encoded query without padding)
 curl --http2 --cacert /etc/dnscacher/tls/cert.pem \
   'https://127.0.0.1:8443/dns-query?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB'
+
+# DoH3 POST over HTTP/3.  curl needs an HTTP/3-enabled build.
+curl --http3-only --cacert /etc/dnscacher/tls/cert.pem \
+  -H 'content-type: application/dns-message' \
+  --data-binary @query.bin https://127.0.0.1:8443/dns-query
 ```

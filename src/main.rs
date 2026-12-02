@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use dnscacher::{
     cache::{self, DnsCache},
-    config::{CacheConfig, Config},
+    config::{normalize_domain, CacheConfig, Config},
     control,
     hosts::HostsStore,
     rules::RulesStore,
@@ -134,6 +134,20 @@ async fn main() -> Result<()> {
         deny: config.dns.deny,
         rate_limit: server::RateLimiter::new(&config.server.rate_limit),
         client_connections: server::ClientConnections::new(config.server.max_connections_per_ip),
+        upstream_limits: server::UpstreamLimits::new(
+            config.dns.max_upstream_global,
+            config.dns.max_upstream_per_client,
+        ),
+        access: config.server.access.clone(),
+        limits: config.server.limits.clone(),
+        query_log: config.server.query_log.clone(),
+        rebinding: config.dns.rebinding,
+        rebinding_exceptions: config
+            .dns
+            .rebinding_exceptions
+            .iter()
+            .filter_map(|domain| normalize_domain(domain).ok())
+            .collect(),
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

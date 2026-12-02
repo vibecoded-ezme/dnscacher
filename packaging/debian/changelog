@@ -1,3 +1,13 @@
+dnscacher (0.5.0) unstable; urgency=medium
+
+  * Add DNS-over-HTTPS/3 (HTTP/3) server and upstream support.
+  * Add client IP allowlists/denylists and DNS rebinding protection.
+  * Add global/per-client upstream limits and global rate-limit fallback.
+  * Add DNS complexity limits, query-log privacy controls and stricter HTTP timeouts.
+  * Harden cache snapshots against symlink and filesystem races.
+
+ -- ez-me <66479626+ez-me@users.noreply.github.com>  Wed, 02 Dec 2026 00:00:00 +0000
+
 dnscacher (0.4.0) unstable; urgency=medium
 
   * Add DNS-over-QUIC (RFC 9250) server and upstream support.

@@ -51,13 +51,35 @@ pub fn load_server_config(
 
 /// Build a QUIC server configuration for the DoQ listener (RFC 9250).
 pub fn load_quic_server_config(cert: &Path, key: &Path) -> Result<quinn::ServerConfig> {
-    let tls = load_server_config(cert, key, &[b"doq"])?;
+    load_quic_server_config_with(cert, key, &[b"doq"], 64)
+}
+
+/// Build a QUIC server configuration for a DNS-over-HTTPS/3 listener.
+/// `max_concurrent_streams` is applied as the QUIC bidirectional stream limit;
+/// zero keeps the QUIC default.
+pub fn load_h3_server_config(
+    cert: &Path,
+    key: &Path,
+    max_concurrent_streams: u32,
+) -> Result<quinn::ServerConfig> {
+    load_quic_server_config_with(cert, key, &[b"h3"], max_concurrent_streams)
+}
+
+fn load_quic_server_config_with(
+    cert: &Path,
+    key: &Path,
+    alpn: &[&[u8]],
+    max_concurrent_streams: u32,
+) -> Result<quinn::ServerConfig> {
+    let tls = load_server_config(cert, key, alpn)?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .context("QUIC needs a TLS 1.3 cipher suite supported by the ring provider")?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
 
     let mut transport = quinn::TransportConfig::default();
-    transport.max_concurrent_bidi_streams(64u32.into());
+    if max_concurrent_streams > 0 {
+        transport.max_concurrent_bidi_streams(max_concurrent_streams.into());
+    }
     transport.max_idle_timeout(Some(
         quinn::IdleTimeout::try_from(Duration::from_secs(300))
             .context("invalid QUIC idle timeout")?,
