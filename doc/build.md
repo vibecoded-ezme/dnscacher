@@ -66,6 +66,25 @@ cargo deny check
 `cargo deny` reads `deny.toml` and checks advisories, licenses, duplicate
 versions and crate sources.
 
+### Fuzzing
+
+The `fuzz/` directory contains libFuzzer targets for the parsers that consume
+untrusted input: configuration, cache snapshots, hosts files, rewrite rules and
+DoH GET query parameters.
+
+```sh
+cargo install cargo-fuzz
+cargo fuzz run -s none config
+cargo fuzz run -s none snapshot
+cargo fuzz run -s none rules
+cargo fuzz run -s none hosts
+cargo fuzz run -s none doh_query
+```
+
+`-s none` builds on a stable toolchain without a sanitizer.  For coverage-guided
+fuzzing with AddressSanitizer use a nightly toolchain and omit `-s none`.
+Corpus and crash artifacts are written under `fuzz/` and are git-ignored.
+
 ### Purging the cache
 
 ```sh
