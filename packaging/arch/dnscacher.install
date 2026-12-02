@@ -14,12 +14,17 @@ EOF
         cat <<'EOF'
 dnscacher is installed but no systemd service was registered.
 
-On Artix s6, install the dnscacher-s6 package, then enable the service:
+On Artix, install the service package for your init system:
 
-  sudo s6 set enable dnscacher
-  sudo s6 set commit
-  sudo s6 live install
-  sudo s6 live start dnscacher
+  dnscacher-openrc   sudo rc-update add dnscacher default
+                     sudo rc-service dnscacher start
+  dnscacher-dinit    sudo dinitctl enable dnscacher
+                     sudo dinitctl start dnscacher
+  dnscacher-runit    sudo ln -s /etc/runit/sv/dnscacher /run/runit/service/
+                     sudo sv start dnscacher
+  dnscacher-s6       sudo s6 set enable dnscacher
+                     sudo s6 set commit && sudo s6 live install
+                     sudo s6 live start dnscacher
 
 Configuration: /etc/dnscacher.toml (listens on 127.0.0.1:53 by default).
 EOF

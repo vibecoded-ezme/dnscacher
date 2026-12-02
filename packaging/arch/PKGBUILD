@@ -9,9 +9,9 @@
 # sha256sums instead of SKIP.
 
 pkgname=dnscacher
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
-pkgdesc='Caching DNS forwarder with UDP, TCP, DoT and DoH server and upstreams'
+pkgdesc='Caching DNS forwarder with UDP, TCP, DoT, DoQ and DoH server and upstreams'
 arch=('x86_64' 'aarch64')
 url='https://github.com/vibecoded-ezme/dnscacher'
 license=('MIT')
@@ -40,6 +40,9 @@ package() {
     install -Dm755 target/release/dnscacher "$pkgdir/usr/bin/dnscacher"
     install -Dm644 deploy/dnscacher.toml "$pkgdir/etc/dnscacher.toml"
     install -Dm644 README.md "$pkgdir/usr/share/doc/dnscacher/README.md"
+    install -d "$pkgdir/usr/share/doc/dnscacher/doc"
+    install -m644 doc/build.md doc/dot-doh.md doc/distros.md \
+        "$pkgdir/usr/share/doc/dnscacher/doc/"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/dnscacher/LICENSE"
 
     # The source unit targets a /usr/local install; adjust it for the package.

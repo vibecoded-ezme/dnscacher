@@ -1,3 +1,12 @@
+dnscacher (0.4.0) unstable; urgency=medium
+
+  * Add DNS-over-QUIC (RFC 9250) server and upstream support.
+  * Add per-client connection limits and bound DoQ in-flight queries.
+  * Harden cache snapshots and upstream DoH response handling.
+  * Update documentation for DoQ, resource limits and DoS guidance.
+
+ -- ez-me <66479626+ez-me@users.noreply.github.com>  Wed, 02 Dec 2026 00:00:00 +0000
+
 dnscacher (0.3.0) unstable; urgency=medium
 
   * Add an s6-rc service for Artix Linux.

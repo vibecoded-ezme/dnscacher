@@ -22,6 +22,8 @@ override_dh_auto_install:
 	dh_install --sourcedir=.
 	install -Dm644 deploy/dnscacher.service \
 		debian/dnscacher/usr/lib/systemd/system/dnscacher.service
+	install -d debian/dnscacher/usr/share/doc/dnscacher/doc
+	install -m644 doc/*.md debian/dnscacher/usr/share/doc/dnscacher/doc/
 	sed -i \
 		-e 's#/usr/local/bin/#/usr/bin/#' \
 		-e 's#/usr/local/share/#/usr/share/#' \

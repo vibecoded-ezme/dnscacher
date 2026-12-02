@@ -243,6 +243,8 @@ install -Dm755 "$binary" "$stage/usr/bin/$PKG"
 install -Dm644 "$REPO_DIR/deploy/dnscacher.toml" "$stage/etc/dnscacher.toml"
 install -Dm644 "$REPO_DIR/README.md" "$stage/README.md"
 install -Dm644 "$REPO_DIR/LICENSE" "$stage/LICENSE"
+install -d "$stage/doc"
+install -m644 "$REPO_DIR"/doc/*.md "$stage/doc/"
 
 # The source unit targets a /usr/local install; adjust it for the package.
 sed -e 's#/usr/local/bin/#/usr/bin/#' \

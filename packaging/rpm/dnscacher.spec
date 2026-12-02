@@ -8,7 +8,7 @@
 
 # These defaults let the spec build without extra --define options.  The
 # build-rpm.sh wrapper overrides them from Cargo.toml and uname -m.
-%{!?dnscacher_version: %global dnscacher_version 0.3.0}
+%{!?dnscacher_version: %global dnscacher_version 0.4.0}
 %{!?dnscacher_release: %global dnscacher_release 1}
 %{!?dnscacher_arch: %global dnscacher_arch x86_64}
 
@@ -19,7 +19,7 @@
 Name:           dnscacher
 Version:        %{dnscacher_version}
 Release:        %{dnscacher_release}%{?dist}
-Summary:        Caching DNS forwarder with UDP, TCP, DoT and DoH support
+Summary:        Caching DNS forwarder with UDP, TCP, DoT, DoQ and DoH support
 
 License:        MIT
 URL:            https://github.com/vibecoded-ezme/dnscacher
@@ -35,7 +35,7 @@ Requires(postun): systemd
 %description
 dnscacher is a small caching DNS forwarder.  It serves plain DNS over UDP and
 TCP as well as DNS over TLS (DoT) and DNS over HTTPS (DoH), forwards misses to
-plain, DoT or DoH upstreams, and keeps a persistent cache.
+plain, DoT, DoQ or DoH upstreams, and keeps a persistent cache.
 
 It supports per-domain upstream routing, fixed-lifetime positive and negative
 caching, hosts-file records and deny lists, AdGuard-style $dnsrewrite rules,
@@ -55,6 +55,9 @@ mkdir -p %{buildroot}
 cp -a usr %{buildroot}/
 cp -a etc %{buildroot}/
 install -Dm644 README.md %{buildroot}%{_docdir}/dnscacher/README.md
+install -Dm644 doc/build.md %{buildroot}%{_docdir}/dnscacher/doc/build.md
+install -Dm644 doc/dot-doh.md %{buildroot}%{_docdir}/dnscacher/doc/dot-doh.md
+install -Dm644 doc/distros.md %{buildroot}%{_docdir}/dnscacher/doc/distros.md
 install -Dm644 LICENSE %{buildroot}%{_licensedir}/dnscacher/LICENSE
 
 %files
@@ -62,6 +65,9 @@ install -Dm644 LICENSE %{buildroot}%{_licensedir}/dnscacher/LICENSE
 %config(noreplace) %{_sysconfdir}/dnscacher.toml
 %{_unitdir}/dnscacher.service
 %{_docdir}/dnscacher/README.md
+%{_docdir}/dnscacher/doc/build.md
+%{_docdir}/dnscacher/doc/dot-doh.md
+%{_docdir}/dnscacher/doc/distros.md
 %license %{_licensedir}/dnscacher/LICENSE
 
 %post
@@ -101,6 +107,11 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 
 %changelog
+* Wed Dec 02 2026 ez-me <66479626+ez-me@users.noreply.github.com> - 0.4.0-1
+- Add DNS-over-QUIC (RFC 9250) server and upstream support
+- Add per-client connection limits and DoQ in-flight caps
+- Harden cache snapshots and DoH response handling
+
 * Thu Nov 26 2026 ez-me <66479626+ez-me@users.noreply.github.com> - 0.3.0-1
 - Add s6 service and RPM packaging; drop 32-bit architecture targets
 

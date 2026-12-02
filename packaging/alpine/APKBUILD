@@ -1,8 +1,8 @@
 # Maintainer: ez-me <66479626+ez-me@users.noreply.github.com>
 pkgname=dnscacher
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=0
-pkgdesc="Caching DNS forwarder with UDP, TCP, DoT and DoH support"
+pkgdesc="Caching DNS forwarder with UDP, TCP, DoT, DoQ and DoH support"
 url="https://github.com/vibecoded-ezme/dnscacher"
 arch="x86_64 aarch64 ppc64le s390x"
 license="MIT"
@@ -38,6 +38,8 @@ package() {
 		"$pkgdir"/etc/dnscacher.toml
 	install -Dm644 README.md \
 		"$pkgdir"/usr/share/doc/$pkgname/README.md
+	install -d "$pkgdir"/usr/share/doc/$pkgname/doc
+	install -m644 doc/*.md "$pkgdir"/usr/share/doc/$pkgname/doc/
 	install -Dm644 LICENSE \
 		"$pkgdir"/usr/share/licenses/$pkgname/LICENSE
 	install -Dm755 "$srcdir"/$pkgname.initd \
@@ -49,8 +51,8 @@ package() {
 # Run 'abuild checksum' after the v$pkgver tag is published, or after placing
 # the source tarball in $SRCDEST, to fill in the tarball checksum below.
 sha512sums="
-0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000  dnscacher-0.3.0.tar.gz
+0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000  dnscacher-0.4.0.tar.gz
 754f0f88a3867d1be13cbadc98e279091f9d9651c823f1660c88627ed09d7825abcc4566041461e19cc783743afdc9b639feb8ac30352f32f499078f90f59713  dnscacher.initd
 3337335e69f81fb1dd15149b999bec2c39ef738445a2b88e9fb5055afd3e6a373003fec72bdfe0880387f9f4dd5b22c8aac1d7d5cb9fa8a07ce7fff955ab3dec  dnscacher.confd
-90b9bf48b804f2048a5f47512d35c79245e24df1b6b5884ba0e2fd0dd15265643df0b0ab9af1dd8e7b8b0e74c188b21f66f1b35671db14787acda719d711c82c  build-apk.sh
+8ba3b90399f572a2686a7ee350b1e16e622437f332a4c4c0cce8c124b4216386deb3750f5e0a70a453de3711afc59c39b1dcc231b8893b561d90300f86c14375  build-apk.sh
 "

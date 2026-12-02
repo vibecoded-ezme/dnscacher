@@ -65,12 +65,13 @@ mkdir -p \
     "$STAGE_DIR/usr/bin" \
     "$STAGE_DIR/etc" \
     "$STAGE_DIR/usr/lib/systemd/system" \
-    "$STAGE_DIR/usr/share/doc/$PKG" \
+    "$STAGE_DIR/usr/share/doc/$PKG/doc" \
     "$CONTROL_DIR"
 
 install -Dm755 "$REPO_DIR/target/release/dnscacher" "$STAGE_DIR/usr/bin/dnscacher"
 install -Dm644 "$REPO_DIR/deploy/dnscacher.toml" "$STAGE_DIR/etc/dnscacher.toml"
 install -Dm644 "$REPO_DIR/README.md" "$STAGE_DIR/usr/share/doc/$PKG/README.md"
+install -m644 "$REPO_DIR"/doc/*.md "$STAGE_DIR/usr/share/doc/$PKG/doc/"
 install -Dm644 "$SCRIPT_DIR/copyright" "$STAGE_DIR/usr/share/doc/$PKG/copyright"
 gzip -9n -c "$SCRIPT_DIR/changelog" > "$STAGE_DIR/usr/share/doc/$PKG/changelog.gz"
 chmod 644 "$STAGE_DIR/usr/share/doc/$PKG/changelog.gz"
@@ -93,10 +94,10 @@ Depends: libc6, libgcc-s1
 Section: net
 Priority: optional
 Homepage: https://github.com/vibecoded-ezme/dnscacher
-Description: caching DNS forwarder with DoT and DoH support
+Description: caching DNS forwarder with DoT, DoQ and DoH support
  dnscacher is a small caching DNS forwarder.  It serves plain DNS over UDP and
  TCP as well as DNS over TLS (DoT) and DNS over HTTPS (DoH), forwards misses to
- plain, DoT or DoH upstreams, and keeps a persistent cache.
+ plain, DoT, DoQ or DoH upstreams, and keeps a persistent cache.
  .
  It supports per-domain upstream routing, fixed-lifetime positive and negative
  caching, hosts-file records and deny lists, AdGuard-style \$dnsrewrite rules,

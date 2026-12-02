@@ -21,7 +21,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 BUILD_DIR="$REPO_DIR/target/alpine"
 PKG=dnscacher
-PKGDESC="Caching DNS forwarder with UDP, TCP, DoT and DoH support"
+PKGDESC="Caching DNS forwarder with UDP, TCP, DoT, DoQ and DoH support"
 URL="https://github.com/vibecoded-ezme/dnscacher"
 MAINTAINER="ez-me <66479626+ez-me@users.noreply.github.com>"
 
@@ -217,6 +217,8 @@ pre="$BUILD_DIR/pre-install"
 install -Dm755 "$binary" "$main/usr/bin/$PKG"
 install -Dm644 "$REPO_DIR/deploy/dnscacher.toml" "$main/etc/dnscacher.toml"
 install -Dm644 "$REPO_DIR/README.md" "$main/usr/share/doc/$PKG/README.md"
+install -d "$main/usr/share/doc/$PKG/doc"
+install -m644 "$REPO_DIR"/doc/*.md "$main/usr/share/doc/$PKG/doc/"
 install -Dm644 "$REPO_DIR/LICENSE" "$main/usr/share/licenses/$PKG/LICENSE"
 
 install -Dm755 "$SCRIPT_DIR/$PKG.initd" "$openrc/etc/init.d/$PKG"

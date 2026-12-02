@@ -34,6 +34,10 @@ mkdir -p "$BUILD_DIR/dnscacher-$pkgver"
 tar -C "$REPO_DIR" \
     --exclude='./target' \
     --exclude='./.git' \
+    --exclude='./fuzz/target' \
+    --exclude='./fuzz/corpus' \
+    --exclude='./fuzz/artifacts' \
+    --exclude='./fuzz/coverage' \
     -cf - . |
     tar -C "$BUILD_DIR/dnscacher-$pkgver" -xf -
 
