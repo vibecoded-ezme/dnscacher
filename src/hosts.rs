@@ -7,13 +7,18 @@
 
 use std::{
     collections::HashMap,
+    fs::File,
+    io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     time::SystemTime,
 };
 
 use tracing::{debug, info, warn};
+
+const MAX_HOSTS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_HOSTS_ENTRIES: usize = 200_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct Addresses {
@@ -45,11 +50,15 @@ impl Hosts {
         hosts
     }
 
-    pub fn load(paths: &[PathBuf]) -> Self {
+    /// Load every configured file.  The boolean is false when a file existed
+    /// but could not be read, so a reload can keep the previous entries instead
+    /// of silently dropping deny rules.
+    pub fn load(paths: &[PathBuf]) -> (Self, bool) {
         let mut hosts = Hosts::default();
+        let mut complete = true;
 
         for path in paths {
-            let text = match std::fs::read_to_string(path) {
+            let text = match read_limited(path) {
                 Ok(text) => text,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     debug!(path = %path.display(), "hosts file does not exist");
@@ -57,6 +66,7 @@ impl Hosts {
                 }
                 Err(error) => {
                     warn!(path = %path.display(), %error, "failed to read hosts file");
+                    complete = false;
                     continue;
                 }
             };
@@ -76,7 +86,7 @@ impl Hosts {
             );
         }
 
-        hosts
+        (hosts, complete)
     }
 
     /// Returns local address records for a name, if the name is known.
@@ -124,11 +134,13 @@ impl Hosts {
             for host in &fields[1..] {
                 if let Some(host) = normalize_hostname(host) {
                     if is_deny_entry {
-                        self.deny.push(DenyPattern {
-                            pattern: host,
-                            address: Some(address),
-                        });
-                        blocks += 1;
+                        if self.deny.len() < MAX_HOSTS_ENTRIES {
+                            self.deny.push(DenyPattern {
+                                pattern: host,
+                                address: Some(address),
+                            });
+                            blocks += 1;
+                        }
                     } else {
                         self.add_address(address, &host);
                         records += 1;
@@ -166,6 +178,9 @@ impl Hosts {
 
         let count = patterns.len();
         for pattern in patterns {
+            if self.deny.len() >= MAX_HOSTS_ENTRIES {
+                break;
+            }
             self.deny.push(DenyPattern {
                 pattern,
                 address: address_hint,
@@ -176,6 +191,9 @@ impl Hosts {
     }
 
     fn add_address(&mut self, address: IpAddr, host: &str) {
+        if !self.entries.contains_key(host) && self.entries.len() >= MAX_HOSTS_ENTRIES {
+            return;
+        }
         let entry = self.entries.entry(host.to_string()).or_default();
         match address {
             IpAddr::V4(address) => {
@@ -198,6 +216,20 @@ impl Hosts {
     }
 }
 
+fn read_limited(path: &Path) -> std::io::Result<String> {
+    let file = File::open(path)?;
+    let mut text = String::new();
+    file.take(MAX_HOSTS_FILE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_HOSTS_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "hosts file is too large",
+        ));
+    }
+    Ok(text)
+}
+
 /// A shared, periodically reloadable hosts table.
 type FileStamps = Vec<Option<(Option<SystemTime>, u64)>>;
 
@@ -209,18 +241,21 @@ pub struct HostsStore {
 }
 
 impl HostsStore {
-    pub fn new(paths: Vec<PathBuf>) -> Self {
+    pub fn new(paths: Vec<PathBuf>) -> anyhow::Result<Self> {
         let stamps = file_stamps(&paths);
-        let hosts = Hosts::load(&paths);
-        Self {
+        let (hosts, complete) = Hosts::load(&paths);
+        if !complete {
+            anyhow::bail!("failed to load one or more configured hosts files");
+        }
+        Ok(Self {
             paths,
             inner: Arc::new(RwLock::new(Arc::new(hosts))),
             stamps: Arc::new(Mutex::new(stamps)),
-        }
+        })
     }
 
     pub fn get(&self) -> Arc<Hosts> {
-        self.inner.read().expect("hosts lock poisoned").clone()
+        self.inner.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     pub fn reload(&self) {
@@ -230,16 +265,20 @@ impl HostsStore {
 
         let stamps = file_stamps(&self.paths);
         {
-            let current = self.stamps.lock().expect("hosts stamp lock poisoned");
+            let current = self.stamps.lock().unwrap_or_else(|p| p.into_inner());
             if *current == stamps {
                 return;
             }
         }
 
         info!("hosts files changed, reloading");
-        let hosts = Hosts::load(&self.paths);
-        *self.inner.write().expect("hosts lock poisoned") = Arc::new(hosts);
-        *self.stamps.lock().expect("hosts stamp lock poisoned") = stamps;
+        let (hosts, complete) = Hosts::load(&self.paths);
+        if !complete {
+            warn!("hosts reload was incomplete; keeping the previous entries");
+            return;
+        }
+        *self.inner.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(hosts);
+        *self.stamps.lock().unwrap_or_else(|p| p.into_inner()) = stamps;
     }
 }
 

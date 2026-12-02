@@ -7,6 +7,7 @@
 
 use std::{
     collections::BTreeMap,
+    io::Read,
     net::IpAddr,
     path::{Path, PathBuf},
     str::FromStr,
@@ -28,13 +29,41 @@ const DEFAULT_MAX_UPSTREAM_GLOBAL: usize = 1_024;
 const DEFAULT_MAX_UPSTREAM_PER_CLIENT: usize = 64;
 const DEFAULT_DOH_MAX_CONCURRENT_STREAMS: u32 = 100;
 const DEFAULT_DOH_REQUEST_TIMEOUT_SECS: u64 = 10;
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// Open the configuration as a regular file without blocking on a planted
+/// FIFO, then enforce the size cap while reading.
+fn open_config_file(path: &Path) -> Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path);
+
+    let file = file.with_context(|| format!("failed to open config file {}", path.display()))?;
+    if !file
+        .metadata()
+        .with_context(|| format!("failed to stat config file {}", path.display()))?
+        .is_file()
+    {
+        bail!("config file {} is not a regular file", path.display());
+    }
+    Ok(file)
+}
 const DEFAULT_DOH_CONNECTION_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_MAX_QUERIES: usize = 1;
 const DEFAULT_MAX_ANSWERS: usize = 1_024;
 const DEFAULT_MAX_AUTHORITIES: usize = 256;
 const DEFAULT_MAX_ADDITIONALS: usize = 256;
-const DEFAULT_MAX_RECORDS: usize = 2_048;
+pub const DEFAULT_MAX_RECORDS: usize = 2_048;
 const DEFAULT_MAX_REWRITE_DEPTH: usize = 8;
+pub const DEFAULT_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+pub const DEFAULT_CACHE_MAX_ENTRY_BYTES: usize = 65_535;
 
 /// Domains that are allowed to resolve to private addresses even when DNS
 /// rebinding protection is enabled.  These are the conventional private-use
@@ -43,12 +72,6 @@ pub const DEFAULT_REBINDING_EXCEPTIONS: &[&str] = &[
     "home.arpa",
     "local",
     "localhost",
-    "lan",
-    "internal",
-    "intranet",
-    "private",
-    "corp",
-    "home",
     "0.in-addr.arpa",
     "10.in-addr.arpa",
     "127.in-addr.arpa",
@@ -105,8 +128,22 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
+        let file = open_config_file(path)?;
+        if file
+            .metadata()
+            .with_context(|| format!("failed to stat config file {}", path.display()))?
+            .len()
+            > MAX_CONFIG_BYTES
+        {
+            bail!("config file {} is too large", path.display());
+        }
+        let mut text = String::new();
+        file.take(MAX_CONFIG_BYTES + 1)
+            .read_to_string(&mut text)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
+        if text.len() as u64 > MAX_CONFIG_BYTES {
+            bail!("config file {} grew beyond the size limit", path.display());
+        }
         let config = Self::parse(&text)
             .with_context(|| format!("failed to parse config file {}", path.display()))?;
         config.validate()?;
@@ -122,6 +159,12 @@ impl Config {
         }
         if self.cache.nx == 0 {
             bail!("[cache] nx must be greater than zero");
+        }
+        if self.cache.max_bytes == 0 || self.cache.max_entry_bytes == 0 {
+            bail!("[cache] max_bytes and max_entry_bytes must be greater than zero");
+        }
+        if self.cache.max_entry_bytes > self.cache.max_bytes {
+            bail!("[cache] max_entry_bytes must not exceed max_bytes");
         }
         if self.dns.timeout == 0 || self.dns.timeout > 60 {
             bail!("[dns] timeout must be between 1 and 60 seconds");
@@ -203,12 +246,14 @@ impl Config {
         let upstreams = self.dns.build_upstreams().unwrap_or_default();
         let mut out = String::new();
         out.push_str(&format!(
-            "server: {:?}:{} control={:?} rate_limit={}qps/{}burst max_connections_per_ip={} access_allow={} access_deny={}\n",
+            "server: {:?}:{} control={:?} rate_limit={}qps/{}burst rrl={}qps/{}burst max_connections_per_ip={} access_allow={} access_deny={}\n",
             self.server.address,
             self.server.port,
             self.server.control,
             self.server.rate_limit.qps,
             self.server.rate_limit.effective_burst(),
+            self.server.rate_limit.rrl_qps,
+            self.server.rate_limit.effective_rrl_burst(),
             self.server.max_connections_per_ip,
             self.server.access.allow.len(),
             self.server.access.deny.len()
@@ -284,6 +329,10 @@ pub struct CacheConfig {
     pub persistent: Option<PathBuf>,
     /// Short-lived crash-recovery snapshot, written more frequently.
     pub temporary: Option<PathBuf>,
+    /// Approximate maximum total size of cached DNS messages, in bytes.
+    pub max_bytes: usize,
+    /// Maximum size of one cached DNS message, in bytes.
+    pub max_entry_bytes: usize,
 }
 
 impl Default for CacheConfig {
@@ -293,6 +342,8 @@ impl Default for CacheConfig {
             nx: 3_600,
             persistent: None,
             temporary: None,
+            max_bytes: DEFAULT_CACHE_MAX_BYTES,
+            max_entry_bytes: DEFAULT_CACHE_MAX_ENTRY_BYTES,
         }
     }
 }
@@ -544,6 +595,13 @@ pub struct RateLimitConfig {
     pub global_qps: u32,
     /// Burst for the shared fallback bucket.  Zero reuses its qps value.
     pub global_burst: u32,
+    /// Apply response rate limiting to UDP answers.
+    pub rrl: bool,
+    /// Sustained identical UDP responses per client network and question.
+    /// Zero disables RRL.
+    pub rrl_qps: u32,
+    /// UDP RRL burst size.  Zero means "same as `rrl_qps`".
+    pub rrl_burst: u32,
 }
 
 impl Default for RateLimitConfig {
@@ -554,6 +612,9 @@ impl Default for RateLimitConfig {
             max_clients: DEFAULT_RATE_LIMIT_MAX_CLIENTS,
             global_qps: 0,
             global_burst: 0,
+            rrl: true,
+            rrl_qps: 20,
+            rrl_burst: 40,
         }
     }
 }
@@ -584,6 +645,18 @@ impl RateLimitConfig {
             self.effective_global_qps()
         } else {
             self.global_burst
+        }
+    }
+
+    pub fn rrl_enabled(&self) -> bool {
+        self.rrl && self.rrl_qps > 0
+    }
+
+    pub fn effective_rrl_burst(&self) -> u32 {
+        if self.rrl_burst == 0 {
+            self.rrl_qps
+        } else {
+            self.rrl_burst
         }
     }
 }
@@ -796,6 +869,10 @@ pub struct DnsConfig {
     pub rebinding: bool,
     /// Names (and their subdomains) that may resolve to private addresses.
     pub rebinding_exceptions: Vec<String>,
+    /// Optional PEM CA bundle used to verify DoT, DoQ, DoH and DoH3 upstreams.
+    pub tls_ca_file: Option<PathBuf>,
+    /// Cache answers from a non-primary upstream during failover.
+    pub cache_fallback_answers: bool,
 
     /// `[dns.1]`, `[dns.2]`, ... tables.
     #[serde(flatten)]
@@ -806,7 +883,7 @@ impl Default for DnsConfig {
     fn default() -> Self {
         Self {
             priority: Priority::Order,
-            dnssec: DnssecMode::Allow,
+            dnssec: DnssecMode::Enforce,
             hosts: Vec::new(),
             rules: Vec::new(),
             deny: DenyMode::Nx,
@@ -818,6 +895,8 @@ impl Default for DnsConfig {
                 .iter()
                 .map(|domain| (*domain).to_string())
                 .collect(),
+            tls_ca_file: None,
+            cache_fallback_answers: false,
             upstreams: BTreeMap::new(),
         }
     }
@@ -1075,7 +1154,9 @@ pub enum Priority {
 pub enum DnssecMode {
     /// Do not request DNSSEC records; strip them from responses.
     Off,
-    /// Request DNSSEC when the client asks for it and pass the result through.
+    /// Request DNSSEC when the client asks for it and pass the records through,
+    /// but do not assert the upstream's AD bit because no local validation was
+    /// performed.
     Allow,
     /// Always request DNSSEC and validate answers locally.  A client can
     /// bypass local validation by setting the CD bit.
@@ -1272,17 +1353,15 @@ impl DohSpec {
         };
 
         let mut url = Url::parse(raw).with_context(|| format!("invalid DoH URL {raw:?}"))?;
-        if !matches!(url.scheme(), "https" | "http") {
-            bail!("DoH URL {raw:?} must use http or https");
+        if url.scheme() != "https" {
+            bail!("DoH URL {raw:?} must use https");
         }
         if url.has_host() {
             // Keep an explicit port from the URL, otherwise apply the configured
             // port.  443 is already the default for https and needs no change.
             if url.port().is_none() {
                 if let Some(port) = port.or(table_port) {
-                    if !(url.scheme() == "https" && port == DEFAULT_DOH_PORT)
-                        && !(url.scheme() == "http" && port == 80)
-                    {
+                    if url.scheme() != "https" || port != DEFAULT_DOH_PORT {
                         url.set_port(Some(port))
                             .map_err(|_| anyhow::anyhow!("cannot set port on DoH URL"))?;
                     }
@@ -1296,7 +1375,7 @@ impl DohSpec {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Upstream {
     pub transport: Transport,
     /// Empty means this upstream handles every domain.
@@ -1319,7 +1398,7 @@ impl Upstream {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Transport {
     /// Plain DNS over UDP, with a TCP retry when the response is truncated.
     Udp { address: std::net::SocketAddr },
@@ -2027,5 +2106,30 @@ ipv4 = [ "1.1.1.1" ]
         );
         assert_eq!(doh3.request_timeout, DEFAULT_DOH_REQUEST_TIMEOUT_SECS);
         assert_eq!(doh3.connection_timeout, DEFAULT_DOH_CONNECTION_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn rejects_plaintext_doh_urls() {
+        let dns = parse(
+            r#"
+["1"]
+doh = "http://dns.google/dns-query"
+"#,
+        );
+        assert!(dns.build_upstreams().is_err());
+    }
+
+    #[test]
+    fn secure_defaults_are_enforced() {
+        let config: Config = toml::from_str(
+            r#"
+[dns.1]
+ipv4 = [ "1.1.1.1" ]
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.dns.dnssec, DnssecMode::Enforce);
+        assert!(config.dns.rebinding);
+        assert_eq!(config.cache.max_bytes, DEFAULT_CACHE_MAX_BYTES);
     }
 }

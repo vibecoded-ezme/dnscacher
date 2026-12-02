@@ -1,7 +1,7 @@
 //! Upstream transports and failover logic.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
@@ -28,10 +28,14 @@ use rand::seq::SliceRandom;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{lookup_host, TcpStream, UdpSocket},
+    sync::Semaphore,
     task::JoinSet,
 };
 use tokio_rustls::{
-    rustls::{pki_types::ServerName, ClientConfig, RootCertStore},
+    rustls::{
+        pki_types::{pem::PemObject, CertificateDer, ServerName},
+        ClientConfig, RootCertStore,
+    },
     TlsConnector,
 };
 use tracing::{debug, warn};
@@ -41,10 +45,13 @@ use crate::config::{Config, DnssecMode, Priority, Transport, Upstream};
 
 const UPSTREAM_EDNS_PAYLOAD: u16 = 1232;
 const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
+const MAX_H3_HEADER_BYTES: u64 = 16 * 1024;
 
 pub struct Resolver {
     exchanger: Exchanger,
     dnssec: DnssecMode,
+    cache_fallback_answers: bool,
+    forward: ForwardHandle,
     validator: DnssecDnsHandle<ForwardHandle>,
 }
 
@@ -60,6 +67,7 @@ struct Exchanger {
     doq: DoqClients,
     h3: H3Clients,
     tls: TlsConnector,
+    exchange_permits: Option<Arc<Semaphore>>,
     round_robin: Arc<AtomicUsize>,
 }
 
@@ -69,6 +77,25 @@ struct Exchanger {
 #[derive(Clone)]
 struct ForwardHandle {
     exchanger: Exchanger,
+    /// Last upstream table that answered a question.  Used to preserve the
+    /// fallback-cache policy across DNSSEC validation, which otherwise hides
+    /// which upstream produced the answer.
+    answered: Arc<Mutex<AnsweredMap>>,
+}
+
+const FORWARD_HANDLE_TRACK_LIMIT: usize = 4_096;
+
+type QuestionKey = (String, u16, u16);
+type AnsweredMap = HashMap<QuestionKey, Upstream>;
+
+fn question_key(message: &Message) -> Option<QuestionKey> {
+    message.queries.first().map(|query| {
+        (
+            query.name.to_ascii().to_ascii_lowercase(),
+            u16::from(query.query_type),
+            message.metadata.id,
+        )
+    })
 }
 
 impl DnsHandle for ForwardHandle {
@@ -77,6 +104,7 @@ impl DnsHandle for ForwardHandle {
 
     fn send(&self, request: DnsRequest) -> Self::Response {
         let (mut message, _options) = request.into_parts();
+        let key = question_key(&message);
         message.metadata.authentic_data = false;
         // Ask for unvalidated data with signatures included.  If the upstream
         // resolver has already validated the answer this is harmless, and it
@@ -89,11 +117,25 @@ impl DnsHandle for ForwardHandle {
             .set_dnssec_ok(true);
 
         let exchanger = self.exchanger.clone();
+        let answered = self.answered.clone();
         Box::pin(stream::once(async move {
             let answer = exchanger
                 .resolve_message(message)
                 .await
                 .map_err(|error| NetError::Msg(format!("{error:#}")))?;
+            if let (Some(key), Some(upstream)) = (key, answer.upstream.as_ref()) {
+                let mut answered = answered.lock().unwrap_or_else(|p| p.into_inner());
+                if answered.len() >= FORWARD_HANDLE_TRACK_LIMIT {
+                    // Drop one arbitrary entry instead of clearing everything:
+                    // evicting a legitimate entry only makes its answer
+                    // uncacheable, while a wholesale clear would disable the
+                    // fallback-cache protection for all concurrent queries.
+                    if let Some(evicted) = answered.keys().next().cloned() {
+                        answered.remove(&evicted);
+                    }
+                }
+                answered.insert(key, upstream.clone());
+            }
             let wire = answer.response.to_vec().map_err(NetError::Proto)?;
             DnsResponse::from_buffer(wire).map_err(NetError::Proto)
         }))
@@ -109,11 +151,32 @@ struct DohClients {
     hinted: HashMap<String, reqwest::Client>,
 }
 
-fn http_client(timeout: Duration) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+fn http_client(timeout: Duration, ca: &[reqwest::Certificate]) -> reqwest::ClientBuilder {
+    let mut builder = reqwest::Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
         .pool_max_idle_per_host(8)
-        .user_agent(concat!("dnscacher/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("dnscacher/", env!("CARGO_PKG_VERSION")));
+    for certificate in ca {
+        builder = builder.add_root_certificate(certificate.clone());
+    }
+    builder
+}
+
+pub(crate) fn load_ca_bundle(path: &std::path::Path) -> Result<Vec<CertificateDer<'static>>> {
+    let bytes = crate::tls::read_pem_file(path)
+        .with_context(|| format!("failed to read upstream CA bundle {}", path.display()))?;
+    let certificates = CertificateDer::pem_slice_iter(&bytes)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("failed to parse upstream CA bundle {}", path.display()))?;
+    if certificates.is_empty() {
+        bail!(
+            "upstream CA bundle {} contains no certificates",
+            path.display()
+        );
+    }
+    Ok(certificates)
 }
 
 fn doh_key(host: &str, hints: &[IpAddr]) -> String {
@@ -237,10 +300,12 @@ impl H3Clients {
         let connection = connecting
             .await
             .with_context(|| format!("DoH3 handshake with {host} ({address}) failed"))?;
+        let mut h3_builder = h3::client::builder();
+        h3_builder.max_field_section_size(MAX_H3_HEADER_BYTES);
         let (mut driver, sender): (
             h3::client::Connection<h3_quinn::Connection, Bytes>,
             H3Sender,
-        ) = h3::client::builder()
+        ) = h3_builder
             .build(h3_quinn::Connection::new(connection.clone()))
             .await
             .with_context(|| format!("HTTP/3 setup with {host} ({address}) failed"))?;
@@ -335,6 +400,10 @@ impl DoqClients {
 pub struct ResolvedAnswer {
     pub response: Message,
     pub upstream: Option<Upstream>,
+    /// True when every answer and authority RRset passed local DNSSEC
+    /// validation, i.e. the data is safe to cache regardless of which
+    /// upstream supplied it.
+    pub authenticated: bool,
 }
 
 impl Resolver {
@@ -342,7 +411,41 @@ impl Resolver {
         let upstreams = config.dns.build_upstreams()?;
         let timeout = config.dns.timeout_duration();
 
-        let fallback = http_client(timeout)
+        let mut warned_hosts = HashSet::new();
+        for upstream in &upstreams {
+            let (host, hints) = match &upstream.transport {
+                Transport::Dot { host, hints, .. } | Transport::Doq { host, hints, .. } => {
+                    (Some(host.as_str()), hints)
+                }
+                Transport::Doh { url, hints } | Transport::Doh3 { url, hints } => {
+                    (url.host_str(), hints)
+                }
+                Transport::Udp { .. } => continue,
+            };
+            let Some(host) = host else { continue };
+            if hints.is_empty()
+                && host.parse::<IpAddr>().is_err()
+                && warned_hosts.insert(host.to_ascii_lowercase())
+            {
+                warn!(
+                    host = %host,
+                    "encrypted upstream has no ipv4/ipv6 hints; using the system resolver"
+                );
+            }
+        }
+        let ca_certificates = match &config.dns.tls_ca_file {
+            Some(path) => load_ca_bundle(path)?,
+            None => Vec::new(),
+        };
+        let reqwest_ca = ca_certificates
+            .iter()
+            .map(|certificate| {
+                reqwest::Certificate::from_der(certificate.as_ref())
+                    .context("failed to parse upstream CA certificate")
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let fallback = http_client(timeout, &reqwest_ca)
             .build()
             .context("failed to create HTTP client")?;
 
@@ -372,7 +475,7 @@ impl Resolver {
                 .iter()
                 .map(|address| SocketAddr::new(*address, port))
                 .collect();
-            let client = http_client(timeout)
+            let client = http_client(timeout, &reqwest_ca)
                 .resolve_to_addrs(host, &addresses)
                 .build()
                 .with_context(|| format!("failed to create HTTP client for {host}"))?;
@@ -381,6 +484,11 @@ impl Resolver {
 
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for certificate in &ca_certificates {
+            roots
+                .add(certificate.clone())
+                .context("failed to add upstream CA certificate to TLS roots")?;
+        }
         let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
         let tls_config = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
@@ -390,6 +498,11 @@ impl Resolver {
 
         let mut quic_roots = RootCertStore::empty();
         quic_roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for certificate in &ca_certificates {
+            quic_roots
+                .add(certificate.clone())
+                .context("failed to add upstream CA certificate to QUIC roots")?;
+        }
         let mut quic_tls = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .context("failed to configure DoQ TLS")?
@@ -409,6 +522,11 @@ impl Resolver {
 
         let mut h3_roots = RootCertStore::empty();
         h3_roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for certificate in &ca_certificates {
+            h3_roots
+                .add(certificate.clone())
+                .context("failed to add upstream CA certificate to HTTP/3 roots")?;
+        }
         let mut h3_tls = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .context("failed to configure DoH3 TLS")?
@@ -434,15 +552,21 @@ impl Resolver {
             doq: DoqClients::new(doq_config),
             h3: H3Clients::new(h3_config),
             tls: TlsConnector::from(Arc::new(tls_config)),
+            exchange_permits: (config.dns.max_upstream_global > 0)
+                .then(|| Arc::new(Semaphore::new(config.dns.max_upstream_global))),
             round_robin: Arc::new(AtomicUsize::new(0)),
         };
-        let validator = DnssecDnsHandle::new(ForwardHandle {
+        let forward = ForwardHandle {
             exchanger: exchanger.clone(),
-        });
+            answered: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let validator = DnssecDnsHandle::new(forward.clone());
 
         Ok(Self {
             exchanger,
             dnssec: config.dns.dnssec,
+            cache_fallback_answers: config.dns.cache_fallback_answers,
+            forward,
             validator,
         })
     }
@@ -463,10 +587,32 @@ impl Resolver {
         self.exchanger.resolve_message(query).await
     }
 
+    /// Whether an answer should be inserted into the shared cache.  In
+    /// `order` mode, answers from a non-primary upstream are served but not
+    /// cached unless `cache_fallback_answers` is enabled, so a compromised
+    /// fallback cannot poison the cache.
+    pub fn should_cache_answer(
+        &self,
+        upstream: Option<&Upstream>,
+        name: &str,
+        authenticated: bool,
+    ) -> bool {
+        if self.cache_fallback_answers {
+            return true;
+        }
+        match upstream {
+            Some(upstream) => self.exchanger.is_primary(upstream, name),
+            // Unknown origin: a secure DNSSEC answer is still safe to cache;
+            // otherwise order mode must assume it came from a fallback.
+            None => authenticated || self.exchanger.priority != Priority::Order,
+        }
+    }
+
     /// Validate a prepared query with hickory's DNSSEC chain-of-trust code.
     /// The recursive DNSKEY/DS/NSEC lookups are forwarded through the same
     /// upstream selection as ordinary queries.
     async fn resolve_validated(&self, mut query: Message) -> Result<ResolvedAnswer> {
+        let original_key = question_key(&query);
         // Suppress filtering by a validating forwarder: local validation needs
         // the original RRSIG and NSEC records even when the answer is bogus.
         query.metadata.checking_disabled = true;
@@ -516,14 +662,93 @@ impl Resolver {
         let secure = records().all(|record| record.proof.is_secure());
         message.metadata.authentic_data = secure;
 
+        // Recover which upstream produced the *client's* answer.  Validation
+        // lookups may have run afterwards, but they are keyed by their own
+        // name/type and do not overwrite this entry.
+        let upstream = original_key.and_then(|key| {
+            self.forward
+                .answered
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key)
+        });
+
         Ok(ResolvedAnswer {
             response: message,
-            upstream: None,
+            upstream,
+            authenticated: secure,
         })
     }
 }
 
+/// Maximum number of endpoints queried concurrently by `priority = "all"`.
+const MAX_PARALLEL_UPSTREAMS: usize = 8;
+
+fn spawn_exchange(
+    tasks: &mut JoinSet<(Upstream, Result<Message>)>,
+    exchanger: &Exchanger,
+    query: &Message,
+    upstream: &Upstream,
+) {
+    let upstream = upstream.clone();
+    let query = query.clone();
+    let exchanger = exchanger.clone();
+    tasks.spawn(async move {
+        let response = exchanger.exchange_one(&upstream, &query).await;
+        (upstream, response)
+    });
+}
+
 impl Exchanger {
+    async fn exchange_one(&self, upstream: &Upstream, query: &Message) -> Result<Message> {
+        let _permit = match &self.exchange_permits {
+            Some(permits) => Some(
+                permits
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("upstream exchange limiter closed"))?,
+            ),
+            None => None,
+        };
+        exchange(
+            upstream,
+            query,
+            self.timeout,
+            &self.doh,
+            &self.doq,
+            &self.h3,
+            &self.tls,
+        )
+        .await
+    }
+
+    fn candidates(&self, name: &str) -> Vec<&Upstream> {
+        let specific: Vec<&Upstream> = self
+            .upstreams
+            .iter()
+            .filter(|upstream| upstream.is_domain_specific() && upstream.applies_to(name))
+            .collect();
+
+        if specific.is_empty() {
+            self.upstreams
+                .iter()
+                .filter(|upstream| !upstream.is_domain_specific())
+                .collect()
+        } else {
+            specific
+        }
+    }
+
+    fn is_primary(&self, upstream: &Upstream, name: &str) -> bool {
+        if self.priority != Priority::Order {
+            return true;
+        }
+        self.candidates(name)
+            .first()
+            .is_some_and(|candidate| candidate.table == upstream.table)
+    }
+
     /// Select upstreams for a prepared query and exchange it.
     async fn resolve_message(&self, query: Message) -> Result<ResolvedAnswer> {
         let name = query
@@ -532,20 +757,7 @@ impl Exchanger {
             .map(|query| query.name.to_lowercase().to_ascii())
             .unwrap_or_default();
 
-        let specific: Vec<&Upstream> = self
-            .upstreams
-            .iter()
-            .filter(|upstream| upstream.is_domain_specific() && upstream.applies_to(&name))
-            .collect();
-
-        let candidates: Vec<&Upstream> = if specific.is_empty() {
-            self.upstreams
-                .iter()
-                .filter(|upstream| !upstream.is_domain_specific())
-                .collect()
-        } else {
-            specific
-        };
+        let candidates = self.candidates(&name);
 
         if candidates.is_empty() {
             bail!("no upstream is configured for {name}");
@@ -580,17 +792,7 @@ impl Exchanger {
         let mut last_retryable = None;
 
         for upstream in candidates {
-            match exchange(
-                upstream,
-                query,
-                self.timeout,
-                &self.doh,
-                &self.doq,
-                &self.h3,
-                &self.tls,
-            )
-            .await
-            {
+            match self.exchange_one(upstream, query).await {
                 Ok(response) => {
                     if retryable_response(&response) {
                         warn!(
@@ -603,6 +805,7 @@ impl Exchanger {
                         return Ok(ResolvedAnswer {
                             response,
                             upstream: Some(upstream.clone()),
+                            authenticated: false,
                         });
                     }
                 }
@@ -622,45 +825,49 @@ impl Exchanger {
             return Ok(ResolvedAnswer {
                 response,
                 upstream: Some(upstream),
+                authenticated: false,
             });
         }
 
         bail!("all upstream attempts failed: {}", errors.join("; "))
     }
 
+    /// Query up to `MAX_PARALLEL_UPSTREAMS` candidates at a time.  Bounding
+    /// the fan-out keeps one `all`-mode query from monopolising the global
+    /// upstream exchange permits.
     async fn resolve_all(
         &self,
         query: &Message,
         candidates: Vec<&Upstream>,
     ) -> Result<ResolvedAnswer> {
-        let mut tasks = JoinSet::new();
+        let mut remaining = candidates.into_iter();
+        let mut tasks: JoinSet<(Upstream, Result<Message>)> = JoinSet::new();
         let mut errors = Vec::new();
+        let mut last_retryable = None;
 
-        for upstream in candidates {
-            let upstream = upstream.clone();
-            let query = query.clone();
-            let doh = self.doh.clone();
-            let doq = self.doq.clone();
-            let h3 = self.h3.clone();
-            let tls = self.tls.clone();
-            let timeout = self.timeout;
-            tasks.spawn(async move {
-                let response = exchange(&upstream, &query, timeout, &doh, &doq, &h3, &tls).await;
-                (upstream, response)
-            });
+        for _ in 0..MAX_PARALLEL_UPSTREAMS {
+            let Some(upstream) = remaining.next() else {
+                break;
+            };
+            spawn_exchange(&mut tasks, self, query, upstream);
         }
 
-        let mut last_retryable = None;
         while let Some(joined) = tasks.join_next().await {
             match joined {
                 Ok((upstream, Ok(response))) => {
                     if retryable_response(&response) {
+                        warn!(
+                            upstream = %upstream.table,
+                            response = ?response.metadata.response_code,
+                            "upstream returned a retryable response"
+                        );
                         last_retryable = Some((response, upstream));
                     } else {
                         tasks.abort_all();
                         return Ok(ResolvedAnswer {
                             response,
                             upstream: Some(upstream),
+                            authenticated: false,
                         });
                     }
                 }
@@ -675,12 +882,17 @@ impl Exchanger {
                 }
                 Err(error) => errors.push(format!("upstream task failed: {error}")),
             }
+
+            if let Some(upstream) = remaining.next() {
+                spawn_exchange(&mut tasks, self, query, upstream);
+            }
         }
 
         if let Some((response, upstream)) = last_retryable {
             return Ok(ResolvedAnswer {
                 response,
                 upstream: Some(upstream),
+                authenticated: false,
             });
         }
 
@@ -1257,6 +1469,9 @@ async fn h3_request(sender: &mut H3Sender, url: &Url, wire: &[u8]) -> Result<Vec
     if response.status() != http::StatusCode::OK {
         bail!("DoH3 server returned HTTP {}", response.status());
     }
+    if !is_dns_message_content_type(response.headers()) {
+        bail!("DoH3 server returned a non-DNS content type");
+    }
 
     let mut body = Vec::new();
     while let Some(mut chunk) = stream
@@ -1278,6 +1493,15 @@ async fn h3_request(sender: &mut H3Sender, url: &Url, wire: &[u8]) -> Result<Vec
         bail!("DoH3 server returned an empty DNS response");
     }
     Ok(body)
+}
+
+fn is_dns_message_content_type(headers: &http::HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(|value| value.trim().eq_ignore_ascii_case("application/dns-message"))
+        .unwrap_or(false)
 }
 
 async fn exchange_doh(
@@ -1319,6 +1543,9 @@ async fn doh_request(http: &reqwest::Client, url: &Url, wire: &[u8]) -> Result<V
     let status = response.status();
     if !status.is_success() {
         bail!("DoH server {url} returned HTTP {status}");
+    }
+    if !is_dns_message_content_type(response.headers()) {
+        bail!("DoH server {url} returned a non-DNS content type");
     }
 
     // Never buffer an arbitrary amount of data from a remote server: enforce

@@ -8,7 +8,7 @@
 
 # These defaults let the spec build without extra --define options.  The
 # build-rpm.sh wrapper overrides them from Cargo.toml and uname -m.
-%{!?dnscacher_version: %global dnscacher_version 0.5.0}
+%{!?dnscacher_version: %global dnscacher_version 0.6.0}
 %{!?dnscacher_release: %global dnscacher_release 1}
 %{!?dnscacher_arch: %global dnscacher_arch x86_64}
 
@@ -56,7 +56,10 @@ cp -a usr %{buildroot}/
 cp -a etc %{buildroot}/
 install -Dm644 README.md %{buildroot}%{_docdir}/dnscacher/README.md
 install -Dm644 doc/build.md %{buildroot}%{_docdir}/dnscacher/doc/build.md
+install -Dm644 doc/checks.md %{buildroot}%{_docdir}/dnscacher/doc/checks.md
 install -Dm644 doc/dot-doh.md %{buildroot}%{_docdir}/dnscacher/doc/dot-doh.md
+install -Dm644 doc/upstreams.md %{buildroot}%{_docdir}/dnscacher/doc/upstreams.md
+install -Dm644 doc/security.md %{buildroot}%{_docdir}/dnscacher/doc/security.md
 install -Dm644 doc/distros.md %{buildroot}%{_docdir}/dnscacher/doc/distros.md
 install -Dm644 LICENSE %{buildroot}%{_licensedir}/dnscacher/LICENSE
 
@@ -66,7 +69,10 @@ install -Dm644 LICENSE %{buildroot}%{_licensedir}/dnscacher/LICENSE
 %{_unitdir}/dnscacher.service
 %{_docdir}/dnscacher/README.md
 %{_docdir}/dnscacher/doc/build.md
+%{_docdir}/dnscacher/doc/checks.md
 %{_docdir}/dnscacher/doc/dot-doh.md
+%{_docdir}/dnscacher/doc/upstreams.md
+%{_docdir}/dnscacher/doc/security.md
 %{_docdir}/dnscacher/doc/distros.md
 %license %{_licensedir}/dnscacher/LICENSE
 
@@ -107,11 +113,23 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 
 %changelog
+* Wed Dec 02 2026 ez-me <66479626+ez-me@users.noreply.github.com> - 0.6.0-1
+- Preserve DNSSEC fallback-cache policy and bound its tracking table
+- Cap priority = "all" fan-out and restore the global exchange limit
+- Fail closed on unreadable hosts/rewrite files and reject non-regular inputs
+- Re-check snapshot entries against the current rebinding policy
+- Harden the openat2 fallback and install the control socket atomically
+- Treat IPv4-mapped zero answers as null and cover multicast rebinding
+
 * Wed Dec 02 2026 ez-me <66479626+ez-me@users.noreply.github.com> - 0.5.0-1
 - Add DNS-over-HTTPS/3 (HTTP/3) server and upstream support
 - Add client access lists, rebinding protection and DNS complexity limits
 - Add global rate-limit fallback and upstream concurrency limits
 - Harden cache snapshots and HTTP request/connection handling
+- Enforce HTTPS-only DoH, bailiwick filtering and cache size limits
+- Bound control socket and snapshot loading work
+- Add UDP response rate limiting and authority-record filtering
+- Avoid caching non-primary fallback answers
 
 * Wed Dec 02 2026 ez-me <66479626+ez-me@users.noreply.github.com> - 0.4.0-1
 - Add DNS-over-QUIC (RFC 9250) server and upstream support

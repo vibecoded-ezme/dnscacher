@@ -1,3 +1,18 @@
+dnscacher (0.6.0) unstable; urgency=medium
+
+  * Preserve DNSSEC fallback-cache policy across validation and bound its
+    tracking table.
+  * Bound priority = "all" upstream fan-out and restore the global exchange cap.
+  * Fail closed when configured hosts or rewrite-rule files cannot be read at startup.
+  * Reject FIFOs and other non-regular files for config and PEM inputs.
+  * Re-check snapshot entries against the current rebinding policy on load.
+  * Harden the openat2 fallback against symlinked path components.
+  * Install the control socket atomically with mode 0600.
+  * Treat IPv4-mapped zero answers as null answers and cover multicast rebinding.
+  * Update documentation, security guidance and packaging.
+
+ -- ez-me <66479626+ez-me@users.noreply.github.com>  Wed, 02 Dec 2026 00:00:00 +0000
+
 dnscacher (0.5.0) unstable; urgency=medium
 
   * Add DNS-over-HTTPS/3 (HTTP/3) server and upstream support.
@@ -5,6 +20,10 @@ dnscacher (0.5.0) unstable; urgency=medium
   * Add global/per-client upstream limits and global rate-limit fallback.
   * Add DNS complexity limits, query-log privacy controls and stricter HTTP timeouts.
   * Harden cache snapshots against symlink and filesystem races.
+  * Harden DoH upstreams, enforce bailiwick filtering and cache size limits.
+  * Harden control socket and snapshot loading.
+  * Add UDP response rate limiting and bailiwick/authority filtering.
+  * Do not cache fallback-upstream answers by default.
 
  -- ez-me <66479626+ez-me@users.noreply.github.com>  Wed, 02 Dec 2026 00:00:00 +0000
 

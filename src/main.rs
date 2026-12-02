@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use dnscacher::{
     cache::{self, DnsCache},
-    config::{normalize_domain, CacheConfig, Config},
+    config::{normalize_domain, CacheConfig, Config, Priority},
     control,
     hosts::HostsStore,
     rules::RulesStore,
@@ -96,6 +96,12 @@ async fn main() -> Result<()> {
     }
     config.validate()?;
 
+    if config.dns.priority == Priority::All {
+        warn!(
+            "priority = \"all\" queries every configured endpoint on each cache miss; use it only on local networks with trusted clients"
+        );
+    }
+
     if cli.check {
         print!("{}", config.summary());
         return Ok(());
@@ -118,12 +124,29 @@ async fn main() -> Result<()> {
         "starting dnscacher"
     );
 
-    let cache = Arc::new(DnsCache::new(config.cache.ttl, config.cache.nx));
-    cache.load_from_config(&config.cache).await?;
+    let cache = Arc::new(DnsCache::with_limits(
+        config.cache.ttl,
+        config.cache.nx,
+        config.cache.max_bytes,
+        config.cache.max_entry_bytes,
+        config.server.limits.max_records,
+    ));
+    let rebinding = config.dns.rebinding;
+    let rebinding_exceptions: Vec<String> = config
+        .dns
+        .rebinding_exceptions
+        .iter()
+        .filter_map(|domain| normalize_domain(domain).ok())
+        .collect();
+    cache
+        .load_from_config(&config.cache, |key, message| {
+            !server::rebinding_blocks(rebinding, &rebinding_exceptions, &key.name, message)
+        })
+        .await?;
 
     let resolver = Resolver::new(&config)?;
-    let hosts = HostsStore::new(config.dns.hosts.clone());
-    let rules = RulesStore::new(config.dns.rules.clone());
+    let hosts = HostsStore::new(config.dns.hosts.clone())?;
+    let rules = RulesStore::new(config.dns.rules.clone())?;
 
     let state = Arc::new(AppState {
         cache: cache.clone(),
@@ -133,6 +156,7 @@ async fn main() -> Result<()> {
         dnssec: config.dns.dnssec,
         deny: config.dns.deny,
         rate_limit: server::RateLimiter::new(&config.server.rate_limit),
+        rrl: server::ResponseRateLimiter::new(&config.server.rate_limit),
         client_connections: server::ClientConnections::new(config.server.max_connections_per_ip),
         upstream_limits: server::UpstreamLimits::new(
             config.dns.max_upstream_global,

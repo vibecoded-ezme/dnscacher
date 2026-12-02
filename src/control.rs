@@ -11,17 +11,19 @@
 
 use std::{
     io::ErrorKind,
-    os::unix::fs::{FileTypeExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{bail, Context, Result};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::watch,
+    sync::{watch, Semaphore},
     task::JoinHandle,
+    time::timeout,
 };
 use tracing::{debug, info, warn};
 
@@ -31,6 +33,9 @@ use crate::{
 };
 
 const MAX_COMMAND_BYTES: usize = 1024;
+const MAX_RESPONSE_BYTES: usize = 4096;
+const MAX_CONTROL_CONNECTIONS: usize = 16;
+const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bind the control socket, replacing a stale socket file at the same path.
 pub fn bind(path: &Path) -> Result<UnixListener> {
@@ -38,6 +43,24 @@ pub fn bind(path: &Path) -> Result<UnixListener> {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
+            let metadata = std::fs::metadata(parent)
+                .with_context(|| format!("failed to stat {}", parent.display()))?;
+            if metadata.permissions().mode() & 0o022 != 0 {
+                bail!(
+                    "control socket directory {} must not be group- or world-writable",
+                    parent.display()
+                );
+            }
+            // A directory owned by another user can be swapped or replaced
+            // between the checks below and the bind.  Only accept a directory
+            // owned by the service account.
+            let euid = unsafe { libc::geteuid() };
+            if metadata.uid() != euid {
+                bail!(
+                    "control socket directory {} must be owned by the service user (uid {euid})",
+                    parent.display()
+                );
+            }
         }
     }
 
@@ -56,10 +79,51 @@ pub fn bind(path: &Path) -> Result<UnixListener> {
         }
     }
 
-    let listener = UnixListener::bind(path)
-        .with_context(|| format!("failed to bind control socket {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to restrict permissions on {}", path.display()))?;
+    // Bind under a temporary name first, restrict it, then rename into place.
+    // This avoids exposing the configured path with the process umask before
+    // the mode is tightened.
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("control socket path has no file name"))?;
+    let mut temporary_name = std::ffi::OsString::from(".");
+    temporary_name.push(file_name);
+    temporary_name.push(format!(".tmp.{}", std::process::id()));
+    let temporary = path.with_file_name(temporary_name);
+
+    match std::fs::symlink_metadata(&temporary) {
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            std::fs::remove_file(&temporary).with_context(|| {
+                format!(
+                    "failed to remove stale control socket {}",
+                    temporary.display()
+                )
+            })?;
+        }
+        Ok(_) => bail!(
+            "control socket temporary path {} exists and is not a socket",
+            temporary.display()
+        ),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect {}", temporary.display()));
+        }
+    }
+
+    let listener = UnixListener::bind(&temporary)
+        .with_context(|| format!("failed to bind control socket {}", temporary.display()))?;
+    let result = (|| -> Result<()> {
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600)).with_context(
+            || format!("failed to restrict permissions on {}", temporary.display()),
+        )?;
+        std::fs::rename(&temporary, path)
+            .with_context(|| format!("failed to install control socket {}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
     Ok(listener)
 }
 
@@ -73,6 +137,7 @@ pub fn serve(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         info!(path = %path.display(), "cache control socket listening");
+        let connections = Arc::new(Semaphore::new(MAX_CONTROL_CONNECTIONS));
 
         loop {
             tokio::select! {
@@ -80,9 +145,17 @@ pub fn serve(
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _)) => {
+                            let permit = match connections.clone().try_acquire_owned() {
+                                Ok(permit) => permit,
+                                Err(_) => {
+                                    warn!("too many control socket connections");
+                                    continue;
+                                }
+                            };
                             let cache = cache.clone();
                             let config = config.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 if let Err(error) = handle(stream, cache, config).await {
                                     debug!(%error, "cache control request failed");
                                 }
@@ -125,9 +198,13 @@ pub async fn request(path: &Path, command: &str) -> Result<String> {
 
     let mut response = String::new();
     BufReader::new(stream)
+        .take(MAX_RESPONSE_BYTES as u64)
         .read_line(&mut response)
         .await
         .context("failed to read control response")?;
+    if !response.ends_with('\n') && response.len() >= MAX_RESPONSE_BYTES {
+        bail!("control socket response is too long");
+    }
     if response.is_empty() {
         bail!(
             "control socket {} closed without a response",
@@ -152,15 +229,20 @@ pub fn socket_unavailable(error: &anyhow::Error) -> bool {
 
 async fn handle(stream: UnixStream, cache: Arc<DnsCache>, config: CacheConfig) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
-    let mut line = String::new();
-    BufReader::new(reader)
-        .read_line(&mut line)
-        .await
-        .context("failed to read control command")?;
-    if line.len() > MAX_COMMAND_BYTES {
+    let mut line = Vec::new();
+    let read = timeout(CONTROL_IO_TIMEOUT, async {
+        BufReader::new(reader)
+            .take(MAX_COMMAND_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .await
+    })
+    .await
+    .context("control command timed out")?
+    .context("failed to read control command")?;
+    if read > MAX_COMMAND_BYTES {
         bail!("control command is too long");
     }
-
+    let line = String::from_utf8(line).context("control command is not valid UTF-8")?;
     let command = line.trim();
     let response = if command == "PURGE-ALL" {
         let removed = cache.purge_all().await;
@@ -189,15 +271,19 @@ async fn handle(stream: UnixStream, cache: Arc<DnsCache>, config: CacheConfig) -
         "ERR unknown command".to_string()
     };
 
-    writer
-        .write_all(response.as_bytes())
-        .await
-        .context("failed to send control response")?;
-    writer
-        .write_all(b"\n")
-        .await
-        .context("failed to send control response")?;
-    writer.flush().await.context("failed to flush response")?;
+    timeout(CONTROL_IO_TIMEOUT, async {
+        writer
+            .write_all(response.as_bytes())
+            .await
+            .context("failed to send control response")?;
+        writer
+            .write_all(b"\n")
+            .await
+            .context("failed to send control response")?;
+        writer.flush().await.context("failed to flush response")
+    })
+    .await
+    .context("control response timed out")??;
     Ok(())
 }
 

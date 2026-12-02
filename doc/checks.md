@@ -1,0 +1,188 @@
+# Formatting, linting, tests, audits and fuzzing
+
+[Back to README](../README.md) · [Building](build.md)
+
+This page lists the development checks used by the project and how to run them
+locally.  Run commands from `main/` (the directory containing `Cargo.toml`).
+
+## Toolchain and one-time setup
+
+A current stable Rust toolchain is enough for normal development.  Install the
+components and tools used below:
+
+```sh
+rustup component add rustfmt clippy
+cargo install cargo-audit cargo-deny cargo-fuzz
+```
+
+`cargo-fuzz` needs nightly only when using a sanitizer.  The project's fuzz
+targets can also be built on stable with `-s none`.
+
+## Formatting
+
+Check formatting without modifying files (what CI uses):
+
+```sh
+cargo fmt --check
+```
+
+Apply formatting locally:
+
+```sh
+cargo fmt
+```
+
+The repository has no custom `rustfmt.toml`, so the default `rustfmt` style is
+expected.
+
+## Linting
+
+Run clippy over the library, binaries, tests and examples, treating warnings as
+errors:
+
+```sh
+cargo clippy --all-targets -- -D warnings
+```
+
+Apply automatic suggestions where possible:
+
+```sh
+cargo clippy --all-targets --fix --allow-dirty
+```
+
+Review the diff after `--fix`; not every clippy suggestion is appropriate.
+
+## Tests
+
+Run the full test suite:
+
+```sh
+cargo test --release --locked
+```
+
+During development, a debug build is faster, and a single test can be selected:
+
+```sh
+cargo test
+cargo test --release --locked filters_out_of_bailiwick
+```
+
+Run tests for all targets, including integration tests and examples:
+
+```sh
+cargo test --all-targets --locked
+```
+
+## Dependency and supply-chain checks
+
+Audit the locked dependency graph for known RustSec advisories:
+
+```sh
+cargo audit
+```
+
+`cargo audit` uses the RustSec advisory database.  To refresh it explicitly:
+
+```sh
+cargo audit --fetch
+```
+
+Check advisories, license policy, banned/duplicate crates and allowed sources:
+
+```sh
+cargo deny check
+```
+
+The policy lives in `deny.toml`.  Individual checks can be run separately:
+
+```sh
+cargo deny check advisories
+cargo deny check bans
+cargo deny check licenses
+cargo deny check sources
+```
+
+To inspect duplicate dependency versions without the policy engine:
+
+```sh
+cargo tree --duplicates
+```
+
+## Fuzzing
+
+The `fuzz/` crate contains libFuzzer targets for parsers that handle untrusted
+input:
+
+| Target | Input |
+|--------|-------|
+| `config` | TOML configuration |
+| `snapshot` | postcard cache snapshots |
+| `hosts` | `/etc/hosts`-style files |
+| `rules` | AdGuard-style rewrite rules |
+| `doh_query` | DoH `?dns=` query parameters |
+
+List the available targets:
+
+```sh
+cargo fuzz list
+```
+
+Run a target on stable without a sanitizer:
+
+```sh
+cargo fuzz run -s none config
+cargo fuzz run -s none snapshot
+cargo fuzz run -s none hosts
+cargo fuzz run -s none rules
+cargo fuzz run -s none doh_query
+```
+
+For coverage-guided fuzzing with AddressSanitizer, use a nightly toolchain and
+omit `-s none`:
+
+```sh
+rustup toolchain install nightly
+cargo +nightly fuzz run config
+```
+
+Stop a run with `Ctrl-C`.  libFuzzer writes new inputs to
+`fuzz/corpus/<target>/` and crash reproducers to `fuzz/artifacts/<target>/`.
+Both directories are ignored by git.  A crash artifact can be replayed with:
+
+```sh
+cargo fuzz run -s none config fuzz/artifacts/config/crash-<hash>
+```
+
+Minimize a crashing input before filing a bug:
+
+```sh
+cargo fuzz tmin -s none config fuzz/artifacts/config/crash-<hash>
+```
+
+The fuzz crate can also be type-checked without running a campaign:
+
+```sh
+cargo check --manifest-path fuzz/Cargo.toml
+```
+
+## Full pre-commit / CI check
+
+This is the sequence used before publishing changes:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --release --locked
+cargo audit
+cargo deny check
+cargo check --manifest-path fuzz/Cargo.toml
+```
+
+For a release build, also run:
+
+```sh
+cargo build --release --locked
+```
+
+The static musl build and distro packaging commands are documented in
+[build.md](build.md) and [distros.md](distros.md).

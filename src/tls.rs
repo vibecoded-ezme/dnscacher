@@ -1,6 +1,6 @@
 //! TLS material loading for the inbound DoT, DoQ and DoH listeners.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{io::Read, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use tokio_rustls::rustls::{
@@ -10,6 +10,7 @@ use tokio_rustls::rustls::{
     },
     ServerConfig,
 };
+use tracing::warn;
 
 /// Load a PEM certificate chain and private key into a rustls server config.
 ///
@@ -20,8 +21,9 @@ pub fn load_server_config(
     key_path: &Path,
     alpn: &[&[u8]],
 ) -> Result<Arc<ServerConfig>> {
-    let certificates = CertificateDer::pem_file_iter(cert)
-        .with_context(|| format!("failed to read TLS certificate {}", cert.display()))?
+    let cert_bytes = read_pem_file(cert)
+        .with_context(|| format!("failed to read TLS certificate {}", cert.display()))?;
+    let certificates = CertificateDer::pem_slice_iter(&cert_bytes)
         .collect::<std::result::Result<Vec<_>, _>>()
         .with_context(|| format!("failed to parse TLS certificate {}", cert.display()))?;
     if certificates.is_empty() {
@@ -46,6 +48,9 @@ pub fn load_server_config(
             )
         })?;
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    // Do not accept QUIC/TLS 0-RTT data: replayed DNS requests would be
+    // indistinguishable from fresh ones.
+    config.max_early_data_size = 0;
     Ok(Arc::new(config))
 }
 
@@ -75,6 +80,9 @@ fn load_quic_server_config_with(
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .context("QUIC needs a TLS 1.3 cipher suite supported by the ring provider")?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    // Do not accept QUIC connection migration: ACLs and per-client limits are
+    // evaluated once, using the address that opened the connection.
+    config.migration(false);
 
     let mut transport = quinn::TransportConfig::default();
     if max_concurrent_streams > 0 {
@@ -89,8 +97,22 @@ fn load_quic_server_config_with(
 }
 
 fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
-    let sections = <(SectionKind, Vec<u8>)>::pem_file_iter(path)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = std::fs::metadata(path) {
+            if metadata.permissions().mode() & 0o007 != 0 {
+                warn!(
+                    path = %path.display(),
+                    "TLS private key is world-readable; restrict it to the service account"
+                );
+            }
+        }
+    }
+
+    let key_bytes = read_pem_file(path)
         .with_context(|| format!("failed to read TLS private key {}", path.display()))?;
+    let sections = <(SectionKind, Vec<u8>)>::pem_slice_iter(&key_bytes);
 
     for section in sections {
         let (kind, der) = section
@@ -108,4 +130,30 @@ fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
         "TLS private key {} contains no PRIVATE KEY, RSA PRIVATE KEY, or EC PRIVATE KEY block",
         path.display()
     )
+}
+
+const MAX_PEM_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read a PEM file with a hard size limit.  Certificates, keys and CA bundles
+/// are configuration, but an accidental or hostile huge file should not be
+/// able to consume unbounded memory.
+pub(crate) fn read_pem_file(path: &Path) -> Result<Vec<u8>> {
+    let file =
+        std::fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    if file
+        .metadata()
+        .with_context(|| format!("failed to stat {}", path.display()))?
+        .len()
+        > MAX_PEM_BYTES
+    {
+        bail!("{} is too large", path.display());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PEM_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if bytes.len() as u64 > MAX_PEM_BYTES {
+        bail!("{} grew beyond the size limit", path.display());
+    }
+    Ok(bytes)
 }

@@ -9,7 +9,7 @@
 # sha256sums instead of SKIP.
 
 pkgname=dnscacher
-pkgver=0.5.0
+pkgver=0.6.0
 pkgrel=1
 pkgdesc='Caching DNS forwarder with UDP, TCP, DoT, DoQ and DoH server and upstreams'
 arch=('x86_64' 'aarch64')
@@ -41,7 +41,8 @@ package() {
     install -Dm644 deploy/dnscacher.toml "$pkgdir/etc/dnscacher.toml"
     install -Dm644 README.md "$pkgdir/usr/share/doc/dnscacher/README.md"
     install -d "$pkgdir/usr/share/doc/dnscacher/doc"
-    install -m644 doc/build.md doc/dot-doh.md doc/distros.md \
+    install -m644 doc/build.md doc/checks.md doc/dot-doh.md doc/upstreams.md \
+        doc/security.md doc/distros.md \
         "$pkgdir/usr/share/doc/dnscacher/doc/"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/dnscacher/LICENSE"
 

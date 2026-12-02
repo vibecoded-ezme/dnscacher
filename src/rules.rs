@@ -22,8 +22,10 @@
 use std::{
     collections::HashSet,
     fmt,
+    fs::File,
+    io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, Mutex, RwLock},
     time::SystemTime,
@@ -37,6 +39,10 @@ use hickory_proto::{
     },
 };
 use tracing::{debug, info, warn};
+
+const MAX_RULE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RULES: usize = 100_000;
+const MAX_PATTERN_BYTES: usize = 1024;
 
 /// The subset of a matching rewrite that the resolver needs.
 #[derive(Debug, Clone)]
@@ -73,10 +79,14 @@ pub struct RuleSet {
 }
 
 impl RuleSet {
-    pub fn load(paths: &[PathBuf]) -> Self {
+    /// Load every configured file.  The boolean is false when a file existed
+    /// but could not be read, so a reload can keep the previous rules instead
+    /// of silently dropping them.
+    pub fn load(paths: &[PathBuf]) -> (Self, bool) {
         let mut entries: Vec<(String, String)> = Vec::new();
+        let mut complete = true;
         for path in paths {
-            match std::fs::read_to_string(path) {
+            match read_limited(path) {
                 Ok(text) => {
                     let mut lines = 0usize;
                     for line in text.lines() {
@@ -90,6 +100,7 @@ impl RuleSet {
                 }
                 Err(error) => {
                     warn!(path = %path.display(), %error, "failed to read rewrite rules file");
+                    complete = false;
                 }
             }
         }
@@ -103,7 +114,7 @@ impl RuleSet {
                 "loaded rewrite rules"
             );
         }
-        set
+        (set, complete)
     }
 
     /// Look up the rewrite policy for a query name and record type.
@@ -198,6 +209,13 @@ impl RuleSet {
 
         let mut set = RuleSet::default();
         for (source, line) in entries {
+            if set.rewrites.len() + set.exceptions.len() >= MAX_RULES {
+                warn!(
+                    limit = MAX_RULES,
+                    "too many rewrite rules; ignoring the rest"
+                );
+                break;
+            }
             match parse_line(line) {
                 Ok(Some(parsed)) if badfilters.contains(&parsed.key) => {
                     debug!(source = %source, rule = %line.trim(), "rule disabled by badfilter");
@@ -221,6 +239,20 @@ impl RuleSet {
     }
 }
 
+fn read_limited(path: &Path) -> std::io::Result<String> {
+    let file = File::open(path)?;
+    let mut text = String::new();
+    file.take(MAX_RULE_FILE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_RULE_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "rewrite rules file is too large",
+        ));
+    }
+    Ok(text)
+}
+
 /// A shared, periodically reloadable rule table.
 #[derive(Clone)]
 pub struct RulesStore {
@@ -230,18 +262,21 @@ pub struct RulesStore {
 }
 
 impl RulesStore {
-    pub fn new(paths: Vec<PathBuf>) -> Self {
+    pub fn new(paths: Vec<PathBuf>) -> anyhow::Result<Self> {
         let stamps = file_stamps(&paths);
-        let set = RuleSet::load(&paths);
-        Self {
+        let (set, complete) = RuleSet::load(&paths);
+        if !complete {
+            anyhow::bail!("failed to load one or more configured rewrite rule files");
+        }
+        Ok(Self {
             paths,
             inner: Arc::new(RwLock::new(Arc::new(set))),
             stamps: Arc::new(Mutex::new(stamps)),
-        }
+        })
     }
 
     pub fn get(&self) -> Arc<RuleSet> {
-        self.inner.read().expect("rules lock poisoned").clone()
+        self.inner.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     pub fn reload(&self) {
@@ -251,16 +286,20 @@ impl RulesStore {
 
         let stamps = file_stamps(&self.paths);
         {
-            let current = self.stamps.lock().expect("rules stamp lock poisoned");
+            let current = self.stamps.lock().unwrap_or_else(|p| p.into_inner());
             if *current == stamps {
                 return;
             }
         }
 
         info!("rewrite rules changed, reloading");
-        let set = RuleSet::load(&self.paths);
-        *self.inner.write().expect("rules lock poisoned") = Arc::new(set);
-        *self.stamps.lock().expect("rules stamp lock poisoned") = stamps;
+        let (set, complete) = RuleSet::load(&self.paths);
+        if !complete {
+            warn!("rewrite rules reload was incomplete; keeping the previous rules");
+            return;
+        }
+        *self.inner.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(set);
+        *self.stamps.lock().unwrap_or_else(|p| p.into_inner()) = stamps;
     }
 }
 
@@ -646,6 +685,9 @@ impl Pattern {
         let text = text.trim();
         if text.is_empty() {
             return Err("empty rule pattern".to_string());
+        }
+        if text.len() > MAX_PATTERN_BYTES {
+            return Err("rule pattern is too long".to_string());
         }
         if text.starts_with('/') && text.ends_with('/') {
             return Err("regular expression rules are not supported".to_string());

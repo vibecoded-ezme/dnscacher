@@ -11,7 +11,7 @@ cargo build --release
 sudo ./target/release/dnscacher --config example-config.toml
 ```
 
-Release builds use fat LTO, one codegen unit, `panic = "abort"` and stripped
+Release builds use fat LTO, one codegen unit, `panic = "unwind"` so a panic in one task does not abort the process, and stripped
 symbols (see `[profile.release]` in `Cargo.toml`), so the first build takes
 longer but produces a smaller binary.
 
@@ -53,37 +53,21 @@ Useful options:
 
 `DNSCACHER_CONFIG`, `DNSCACHER_LOG` and `RUST_LOG` are also read.
 
-### Checks
+### Checks and fuzzing
+
+The full list of formatting, linting, test, audit, dependency-policy and fuzzing
+commands is in [checks.md](checks.md).
+
+The short version:
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --release --locked
 cargo audit
 cargo deny check
+cargo check --manifest-path fuzz/Cargo.toml
 ```
-
-`cargo deny` reads `deny.toml` and checks advisories, licenses, duplicate
-versions and crate sources.
-
-### Fuzzing
-
-The `fuzz/` directory contains libFuzzer targets for the parsers that consume
-untrusted input: configuration, cache snapshots, hosts files, rewrite rules and
-DoH GET query parameters.
-
-```sh
-cargo install cargo-fuzz
-cargo fuzz run -s none config
-cargo fuzz run -s none snapshot
-cargo fuzz run -s none rules
-cargo fuzz run -s none hosts
-cargo fuzz run -s none doh_query
-```
-
-`-s none` builds on a stable toolchain without a sanitizer.  For coverage-guided
-fuzzing with AddressSanitizer use a nightly toolchain and omit `-s none`.
-Corpus and crash artifacts are written under `fuzz/` and are git-ignored.
 
 ### Purging the cache
 

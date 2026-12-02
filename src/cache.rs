@@ -40,11 +40,15 @@ use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-use crate::config::{domain_matches, CacheConfig};
+use crate::config::{
+    domain_matches, CacheConfig, DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_MAX_ENTRY_BYTES,
+    DEFAULT_MAX_RECORDS,
+};
 
 const CACHE_VERSION: u32 = 2;
-const MAX_CACHE_ENTRIES: u64 = 100_000;
-const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SNAPSHOT_BYTES: u64 = 384 * 1024 * 1024;
+const MAX_SNAPSHOT_ENTRY_BYTES: usize = 65_535;
+const MAX_SNAPSHOT_ENTRIES: usize = 500_000;
 
 static SNAPSHOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -82,12 +86,16 @@ pub struct CacheEntry {
     pub stored_at: u64,
     pub expires_at: u64,
     pub negative: bool,
+    /// Serialized DNS message size, used by the cache weigher.
+    size: usize,
 }
 
 pub struct DnsCache {
     inner: Cache<CacheKey, CacheEntry>,
     ttl: u32,
     negative_ttl: u32,
+    max_entry_bytes: usize,
+    max_records: usize,
     /// Serializes snapshot writes so a save that started before a purge cannot
     /// land after the purge's save and resurrect the removed entries.
     save_lock: tokio::sync::Mutex<()>,
@@ -95,10 +103,38 @@ pub struct DnsCache {
 
 impl DnsCache {
     pub fn new(ttl: u32, negative_ttl: u32) -> Self {
-        Self {
-            inner: Cache::builder().max_capacity(MAX_CACHE_ENTRIES).build(),
+        Self::with_limits(
             ttl,
             negative_ttl,
+            DEFAULT_CACHE_MAX_BYTES,
+            DEFAULT_CACHE_MAX_ENTRY_BYTES,
+            DEFAULT_MAX_RECORDS,
+        )
+    }
+
+    pub fn with_limits(
+        ttl: u32,
+        negative_ttl: u32,
+        max_bytes: usize,
+        max_entry_bytes: usize,
+        max_records: usize,
+    ) -> Self {
+        let inner = Cache::builder()
+            .max_capacity(max_bytes as u64)
+            // Count a small minimum per entry so a flood of tiny entries is
+            // still bounded by memory, not by an unbounded key count.
+            .weigher(|key: &CacheKey, entry: &CacheEntry| {
+                // Include the key so a snapshot full of long names cannot
+                // bypass the byte budget.
+                (entry.size + key.name.len() + 16).clamp(512, u32::MAX as usize) as u32
+            })
+            .build();
+        Self {
+            inner,
+            ttl,
+            negative_ttl,
+            max_entry_bytes,
+            max_records,
             save_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -152,11 +188,29 @@ impl DnsCache {
     /// Insert a response if it is cacheable, rewriting its record TTLs to the
     /// configured lifetime.  Returns the effective TTL on success.
     pub async fn insert(&self, key: CacheKey, response: &mut Message) -> Option<u32> {
+        if response.queries.len()
+            + response.answers.len()
+            + response.authorities.len()
+            + response.additionals.len()
+            > self.max_records
+        {
+            return None;
+        }
         let (ttl, negative, rewrite_ttls) = self.cache_ttl(response)?;
         let now = now_unix();
 
         if rewrite_ttls {
             override_ttls(response, ttl);
+        }
+        let size = response.to_vec().ok()?.len();
+        if size > self.max_entry_bytes {
+            debug!(
+                query_type = key.query_type,
+                size,
+                limit = self.max_entry_bytes,
+                "response is too large to cache"
+            );
+            return None;
         }
         let message = response.clone();
 
@@ -165,14 +219,12 @@ impl DnsCache {
             stored_at: now,
             expires_at: now.saturating_add(u64::from(ttl)),
             negative,
+            size,
         };
 
         debug!(
-            name = %key.name,
             query_type = key.query_type,
-            ttl,
-            negative,
-            "caching response"
+            ttl, negative, "caching response"
         );
         self.inner.insert(key, entry).await;
         Some(ttl)
@@ -258,23 +310,45 @@ impl DnsCache {
         Ok(())
     }
 
-    pub async fn load_from_config(&self, config: &CacheConfig) -> Result<()> {
+    pub async fn load_from_config<F>(&self, config: &CacheConfig, keep: F) -> Result<()>
+    where
+        F: Fn(&CacheKey, &Message) -> bool,
+    {
         let mut loaded = 0usize;
         for path in config.snapshot_paths() {
-            if !path.exists() {
-                debug!(path = %path.display(), "cache snapshot does not exist");
-                continue;
-            }
-
             let path_for_task = path.clone();
             match tokio::task::spawn_blocking(move || read_snapshot(&path_for_task)).await {
                 Ok(Ok(entries)) => {
-                    let count = entries.len();
+                    let mut count = 0usize;
                     for (key, entry) in entries {
+                        let records = entry.message.queries.len()
+                            + entry.message.answers.len()
+                            + entry.message.authorities.len()
+                            + entry.message.additionals.len();
+                        if records > self.max_records {
+                            warn!(
+                                path = %path.display(),
+                                records,
+                                limit = self.max_records,
+                                "skipping oversized cache snapshot entry"
+                            );
+                            continue;
+                        }
+                        if !keep(&key, &entry.message) {
+                            warn!(
+                                path = %path.display(),
+                                "skipping snapshot entry that violates the current policy"
+                            );
+                            continue;
+                        }
                         self.inner.insert(key, entry).await;
+                        count += 1;
                     }
                     loaded += count;
                     info!(path = %path.display(), entries = count, "loaded cache snapshot");
+                }
+                Ok(Err(error)) if is_not_found(&error) => {
+                    debug!(path = %path.display(), "cache snapshot does not exist");
                 }
                 Ok(Err(error)) => {
                     warn!(path = %path.display(), %error, "failed to load cache snapshot");
@@ -336,7 +410,7 @@ fn write_snapshot(path: &Path, entries: Vec<(CacheKey, CacheEntry)>) -> Result<(
         let wire = match entry.message.to_vec() {
             Ok(wire) => wire,
             Err(error) => {
-                warn!(name = %key.name, %error, "skipping unserializable cache entry");
+                warn!(query_type = key.query_type, %error, "skipping unserializable cache entry");
                 continue;
             }
         };
@@ -417,7 +491,7 @@ fn read_disk(path: &Path) -> Result<DiskCache> {
     let file = openat(
         &directory,
         &name,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         0,
     )
     .with_context(|| format!("failed to open {}", path.display()))?;
@@ -467,17 +541,101 @@ fn open_parent(path: &Path) -> Result<(File, OsString)> {
 
     let parent_c = CString::new(parent.as_os_str().as_bytes())
         .with_context(|| format!("snapshot path {:?} contains a NUL byte", parent))?;
-    let fd = unsafe {
-        libc::open(
-            parent_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
+    let fd = open_directory(&parent_c)
+        .with_context(|| format!("failed to open {}", parent.display()))?;
+    Ok((unsafe { File::from_raw_fd(fd) }, name))
+}
+
+#[cfg(unix)]
+fn open_directory(path: &CString) -> std::io::Result<libc::c_int> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = flags as u64;
+        how.resolve = libc::RESOLVE_NO_SYMLINKS;
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                &how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd >= 0 {
+            return Ok(fd as libc::c_int);
+        }
+        let error = std::io::Error::last_os_error();
+        // Older kernels and some sandboxes do not implement openat2.  Fall
+        // back to openat with O_NOFOLLOW, which still refuses a symlinked
+        // final component but cannot reject symlinks earlier in the path.
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS) | Some(libc::EINVAL)
+        ) {
+            return Err(error);
+        }
+    }
+
+    // Fallback for kernels without openat2: walk each component with
+    // O_NOFOLLOW so no path component can be a symlink.
+    open_directory_walk(path)
+}
+
+#[cfg(unix)]
+fn open_directory_walk(path: &CString) -> std::io::Result<libc::c_int> {
+    let bytes = path.to_bytes();
+    let mut fd = unsafe {
+        if bytes.first() == Some(&b'/') {
+            let root = CString::new("/").expect("static path");
+            libc::open(
+                root.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        } else {
+            let dot = CString::new(".").expect("static path");
+            libc::open(
+                dot.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        }
     };
     if fd < 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("failed to open {}", parent.display()));
+        return Err(std::io::Error::last_os_error());
     }
-    Ok((unsafe { File::from_raw_fd(fd) }, name))
+
+    for component in bytes.split(|byte| *byte == b'/') {
+        if component.is_empty() || component == b"." {
+            continue;
+        }
+        let name = match CString::new(component.to_vec()) {
+            Ok(name) => name,
+            Err(_) => {
+                unsafe { libc::close(fd) };
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "NUL in path component",
+                ));
+            }
+        };
+        let next = unsafe {
+            libc::openat(
+                fd,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        if next < 0 {
+            return Err(error);
+        }
+        fd = next;
+    }
+
+    Ok(fd)
 }
 
 #[cfg(unix)]
@@ -616,10 +774,13 @@ fn decode_snapshot(bytes: &[u8]) -> Result<DiskCache> {
             CACHE_VERSION
         );
     }
-    if disk.entries.len() > MAX_CACHE_ENTRIES as usize {
+    if disk.entries.len() > MAX_SNAPSHOT_ENTRIES {
         bail!("cache snapshot has too many entries");
     }
     for entry in &disk.entries {
+        if entry.wire.len() > MAX_SNAPSHOT_ENTRY_BYTES {
+            bail!("cache snapshot contains an oversized DNS message");
+        }
         Message::from_vec(&entry.wire).context("cache snapshot contains an invalid DNS message")?;
     }
     Ok(disk)
@@ -630,6 +791,14 @@ fn decode_snapshot(bytes: &[u8]) -> Result<DiskCache> {
 pub fn validate_snapshot(bytes: &[u8]) -> Result<()> {
     decode_snapshot(bytes)?;
     Ok(())
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 fn read_snapshot(path: &Path) -> Result<Vec<(CacheKey, CacheEntry)>> {
@@ -654,6 +823,7 @@ fn read_snapshot(path: &Path) -> Result<Vec<(CacheKey, CacheEntry)>> {
                 stored_at: entry.stored_at,
                 expires_at: entry.expires_at,
                 negative: entry.negative,
+                size: entry.wire.len(),
             },
         ));
     }
@@ -1007,6 +1177,20 @@ mod tests {
             )),
         ));
         message
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_entries() {
+        let cache = DnsCache::with_limits(300, 60, 4096, 16, DEFAULT_MAX_RECORDS);
+        let key = CacheKey {
+            name: "example.com.".into(),
+            query_type: 1,
+            query_class: 1,
+            dnssec_ok: false,
+            checking_disabled: false,
+        };
+        let mut response = positive_response(120);
+        assert_eq!(cache.insert(key, &mut response).await, None);
     }
 }
 

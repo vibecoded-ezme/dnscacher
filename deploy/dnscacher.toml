@@ -2,11 +2,14 @@
 # See example-config.toml in the source tree for every option.
 
 [cache]
-ttl = 86_400 # fixed seconds a positive answer is cached (overrides upstream TTL)
+ttl = 86_400 # fixed seconds a positive answer is cached (overrides upstream TTL);
+             # deliberate, but longer values also keep any bad entry longer
 nx = 3_600   # fixed seconds a negative answer is cached (overrides SOA MINIMUM)
 # The packaged systemd and s6 services create this directory.
 persistent = '/var/lib/dnscacher/cache.bin' # loaded at startup, written periodically and on exit
 temporary = '/var/lib/dnscacher/cache.tmp'  # frequent crash-recovery snapshot
+max_bytes = 268_435_456 # approximate total size of cached DNS messages
+max_entry_bytes = 65_535 # largest single cached DNS message
 
 [server]
 address = [ "127.0.0.1", "::1" ]
@@ -27,7 +30,7 @@ max_connections_per_ip = 64
 
 # Optional per-client-IP token bucket.  qps = 0 disables rate limiting and
 # burst defaults to qps.  Over-limit UDP queries are dropped, TCP/DoT/DoQ
-# queries get REFUSED, and DoH requests get HTTP 429.  When max_clients
+# queries get REFUSED, and DoH/DoH3 requests get HTTP 429.  When max_clients
 # buckets are active, new clients use a shared global fallback bucket; the
 # existing per-client buckets are not cleared.
 [server.rate_limit]
@@ -36,6 +39,9 @@ burst = 40
 max_clients = 65_536
 global_qps = 10   # defaults to qps
 global_burst = 20 # defaults to global_qps
+rrl = true        # UDP response rate limiting
+rrl_qps = 20      # identical responses per client network/question
+rrl_burst = 40
 
 # Bounds on message complexity and local rewrite-chain depth.
 # [server.limits]
@@ -75,7 +81,7 @@ global_burst = 20 # defaults to global_qps
 # path = "/dns-query"
 # cert = "/etc/dnscacher/tls/cert.pem"
 # key = "/etc/dnscacher/tls/key.pem"
-# max_concurrent_streams = 100 # HTTP/2 streams per connection; 0 = default
+# max_concurrent_streams = 100 # HTTP/2 streams per connection; 0 = 100
 # request_timeout = 10         # seconds for one request, including its body
 # connection_timeout = 300     # maximum lifetime of one DoH connection
 #
@@ -90,16 +96,19 @@ global_burst = 20 # defaults to global_qps
 
 [dns]
 priority = "order" # order, round-robin, random, all
-dnssec = "allow"   # off, allow, enforce, strict (strict ignores client CD)
+                   # "all" queries every endpoint on a cache miss: trusted local networks only
+dnssec = "enforce" # off, allow, enforce, strict (strict ignores client CD)
 hosts = [ '/etc/hosts', '/etc/hosts.deny' ]
 # AdGuard-style `$dnsrewrite` rules for redirecting or overriding names.
 # rules = [ '/etc/dnscacher.rules' ]
 deny = "nx"        # nx/nxdomain, zero, loopback/loop, ip, or { ip = { ... } }
 # timeout = 5      # seconds per upstream attempt
+# cache_fallback_answers = false # do not cache non-primary fallback answers
 # max_upstream_global = 1_024    # simultaneous resolutions, all clients
 # max_upstream_per_client = 64   # simultaneous resolutions per client
 # rebinding = true               # block public names that answer with private IPs
-# rebinding_exceptions = [ "home.arpa", "lan", "local", "internal" ]
+# rebinding_exceptions = [ "home.arpa", "local", "localhost" ]
+# tls_ca_file = "/etc/dnscacher/upstream-ca.pem" # optional private upstream CA
 
 # Every table can hold several transports, tried as DoQ, DoH3, DoT, DoH, IPv6,
 # IPv4 by default.  DoT/DoQ/DoH hostnames are resolved to the ipv4/ipv6 addresses of

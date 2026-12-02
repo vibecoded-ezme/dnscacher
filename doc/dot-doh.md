@@ -35,7 +35,7 @@ port = 443                    # default 443
 path = "/dns-query"           # default /dns-query
 cert = "/etc/dnscacher/tls/cert.pem"
 key = "/etc/dnscacher/tls/key.pem"
-max_concurrent_streams = 100  # HTTP/2 streams per connection; 0 = protocol default
+max_concurrent_streams = 100  # HTTP/2 streams per connection; 0 = 100
 request_timeout = 10          # seconds for one request, including its body
 connection_timeout = 300      # maximum lifetime of one DoH connection
 
@@ -94,8 +94,9 @@ sudo openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
 Clients must trust that certificate.  `dog` uses OpenSSL's trust store, so for a
 self-signed certificate point `SSL_CERT_FILE` at it; `curl --cacert` and
 `kdig +tls-ca` take the file directly.  With systemd's `DynamicUser=yes`, the
-private key must be readable by the service account.  Either make it
-world-readable (`0644`) or pass it as a systemd credential and point `key` at
+private key must be readable by the service account.  Make it readable only by
+that account (`0600`, or `0640` with a service group), or pass it as a systemd
+credential and point `key` at
 `/run/credentials/dnscacher.service/tls-key`; see the commented
 `LoadCredential=` lines in `deploy/dnscacher.service`.  The Artix OpenRC, dinit,
 runit and s6 services run as root, so the key only needs to be readable by root
