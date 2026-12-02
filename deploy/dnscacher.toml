@@ -15,11 +15,29 @@ port = 53
 # The packaged services create /run/dnscacher at startup.
 control = "/run/dnscacher/control.sock"
 
-# Optional DNS over TLS (RFC 7858) and DNS over HTTPS (RFC 8484) listeners.
-# They use the same cache and policy as the plain server.  The systemd unit
-# runs as a DynamicUser, so either make the key readable by that account or
-# uncomment the LoadCredential= lines in dnscacher.service and use the
-# credential paths.  The s6 service runs as root and reads the key directly.
+# Maximum simultaneous TCP/DoT/DoH/DoQ connections from one client IP.
+# 0 disables the per-IP cap.
+max_connections_per_ip = 64
+
+# Optional per-client-IP token bucket.  qps = 0 disables rate limiting and
+# burst defaults to qps.  Over-limit UDP queries are dropped, TCP/DoT/DoQ
+# queries get REFUSED, and DoH requests get HTTP 429.
+[server.rate_limit]
+qps = 20
+burst = 40
+
+# Optional DNS over TLS (RFC 7858), DNS over QUIC (RFC 9250) and DNS over
+# HTTPS (RFC 8484) listeners.  They use the same cache and policy as the plain
+# server.  The systemd unit runs as a DynamicUser, so either make the key
+# readable by that account or uncomment the LoadCredential= lines in
+# dnscacher.service and use the credential paths.  The s6 service runs as root
+# and reads the key directly.
+#
+# [server.doq]
+# port = 853
+# cert = "/etc/dnscacher/tls/cert.pem"
+# key = "/etc/dnscacher/tls/key.pem"
+#
 # [server.dot]
 # port = 853
 # cert = "/etc/dnscacher/tls/cert.pem"
@@ -40,13 +58,21 @@ hosts = [ '/etc/hosts', '/etc/hosts.deny' ]
 deny = "nx"        # nx/nxdomain, zero, loopback/loop, ip, or { ip = { ... } }
 # timeout = 5      # seconds per upstream attempt
 
-[dns.1]
-# Every table can hold several transports, tried as DoT, DoH, IPv6, IPv4 by default.
-# DoT/DoH hostnames are resolved to the ipv4/ipv6 addresses of the same table first, then via the system resolver.
-# The defaults are port 53 for plain DNS, 853 for DoT and 443 for DoH
+# Every table can hold several transports, tried as DoQ, DoT, DoH, IPv6, IPv4
+# by default.  DoT/DoQ/DoH hostnames are resolved to the ipv4/ipv6 addresses of
+# the same table first, then via the system resolver.
+# The defaults are port 53 for plain DNS, 853 for DoT and DoQ, and 443 for DoH.
 # Use an inline table or a nested [dns.N.ipv4] table when a non-default port is needed.
-# order = [ "dot", "doh", "ipv6", "ipv4" ] # default
+# order = [ "doq", "dot", "doh", "ipv6", "ipv4" ] # default
+
+[dns.1]
 ipv4 = [ "1.1.1.1", "1.0.0.1" ]
 ipv6 = [ "2606:4700:4700::1111", "2606:4700:4700::1001" ]
 dot = "cloudflare-dns.com"
 doh = "https://cloudflare-dns.com/dns-query"
+
+# Uncomment when using a DoQ-capable resolver.  Keep its plain address in the
+# same table as a connection hint; AdGuard is one public example.
+# [dns.2]
+# ipv4 = [ "94.140.14.14" ]
+# doq = "dns.adguard-dns.com"
