@@ -1,9 +1,9 @@
 [package]
 name = "dnscacher"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 authors = ["ez-me <66479626+ez-me@users.noreply.github.com>"]
-description = "A caching DNS forwarder with UDP, TCP, DoT, DoQ and DoH server and upstreams"
+description = "A caching DNS forwarder with UDP, TCP, DoT, DoQ, DoH and DoH3 server and upstreams"
 license = "MIT"
 repository = "https://github.com/vibecoded-ezme/dnscacher"
 readme = "README.md"
@@ -31,6 +31,9 @@ postcard = { version = "1.2.0", default-features = false, features = ["use-std"]
 # Upstream transports
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 webpki-roots = "1"

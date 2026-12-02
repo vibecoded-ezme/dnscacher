@@ -8,10 +8,12 @@ persists its cache across restarts.
 ## Features
 
 - UDP and TCP server on any number of IPv4/IPv6 addresses.
-- Optional DoT (RFC 7858), DoQ (RFC 9250) and DoH (RFC 8484) listeners that
-  share the cache, hosts files, rewrite rules and upstream selection.
+- Optional DoT (RFC 7858), DoQ (RFC 9250), DoH (RFC 8484) and DoH3 (HTTP/3)
+  listeners that share the cache, hosts files, rewrite rules and upstream
+  selection.
 - Plain DNS upstreams (UDP with automatic TCP retry on truncation), DoT and DoQ
-  via rustls/QUIC, and DoH (RFC 8484 POST), with per-table transport ordering.
+  via rustls/QUIC, DoH (RFC 8484 POST) and DoH3 over HTTP/3, with per-table
+  transport ordering.
 - Per-domain upstream routing, including subdomains.
 - Fixed-lifetime positive and negative caching with TTL adjustment on every hit.
 - Persistent cache snapshots and live purging by domain or in full.
@@ -19,11 +21,15 @@ persists its cache across restarts.
   rewriting of upstream `0.0.0.0`/`::` answers.
 - AdGuard-style `$dnsrewrite` rules for CNAME redirects, address overrides and
   response-code overrides.
-- DNSSEC modes: `off`, `allow`, and `enforce`.  `enforce` validates the
-  answer locally from the built-in root trust anchors and returns SERVFAIL for
-  bogus signatures; unsigned zones are still accepted.
-- Per-client-IP token-bucket rate limiting, with separate handling for UDP,
-  TCP/DoT/DoQ and DoH.
+- DNSSEC modes: `off`, `allow`, `enforce` and `strict`.  `enforce` and
+  `strict` validate the answer locally from the built-in root trust anchors and
+  return SERVFAIL for bogus signatures; unsigned zones are still accepted.
+  `strict` ignores a client's CD bit so it cannot skip validation.
+- Client IP allowlists and denylists with IPv4/IPv6 CIDR matching.
+- Per-client-IP token-bucket rate limiting with a shared global fallback when
+  the per-client table is full, plus global and per-client upstream limits.
+- DNS rebinding protection with configurable private-zone exceptions.
+- Per-query logging privacy controls and configurable DNS complexity limits.
 - EDNS(0) with a 1232-byte upstream payload and UDP truncation for plain clients.
 - Query/response matching to reject spoofed or mismatched upstream answers.
 - systemd, OpenRC, dinit, runit and s6 service definitions, plus packages for
@@ -75,22 +81,50 @@ port = 53
 control = "/run/dnscacher/control.sock" # optional; enables live cache purging
 max_connections_per_ip = 64            # simultaneous TCP/DoT/DoH/DoQ; 0 disables
 
+# Optional client address filter.  deny wins; an empty allow list permits all.
+[server.access]
+allow = [ "10.0.0.0/8", "2001:db8::/32" ]
+deny = [ "10.9.0.0/16" ]
+
 # Optional per-client-IP rate limit.  qps = 0 (the default) disables it;
-# burst defaults to qps.
+# burst defaults to qps.  When max_clients buckets are active, new clients
+# share the global fallback bucket instead of resetting everyone's allowance.
 [server.rate_limit]
 qps = 20
 burst = 40
+max_clients = 65_536
+global_qps = 10       # defaults to qps
+global_burst = 20     # defaults to global_qps
 
-# Optional DoT, DoQ and DoH listeners are configured as [server.dot],
-# [server.doq] and [server.doh]; see doc/dot-doh.md.
+# Bounds on queries, records and rewrite-chain depth per message.
+[server.limits]
+max_queries = 1
+max_answers = 1_024
+max_authorities = 256
+max_additionals = 256
+max_records = 2_048
+max_rewrite_depth = 8
+
+# Privacy controls for query log lines.
+[server.query_log]
+enabled = true
+client_ips = true
+query_names = true
+
+# Optional DoT, DoQ, DoH and DoH3 listeners are configured as [server.dot],
+# [server.doq], [server.doh] and [server.doh3]; see doc/dot-doh.md.
 
 [dns]
 priority = "order" # order, round-robin, random, all
-dnssec = "allow"   # off, allow, enforce
+dnssec = "allow"   # off, allow, enforce, strict
 hosts = [ '/etc/hosts', '/etc/hosts.deny' ]
 rules = [ '/etc/dnscacher.rules' ] # optional AdGuard-style $dnsrewrite rules
 deny = "nx"        # nx/nxdomain, zero, loopback/loop, ip, or { ip = { ... } }
 timeout = 5        # optional, seconds per upstream attempt
+max_upstream_global = 1_024      # simultaneous resolutions, all clients; 0 disables
+max_upstream_per_client = 64     # simultaneous resolutions per client; 0 disables
+rebinding = true                 # block public names that answer with private IPs
+rebinding_exceptions = [ "home.arpa", "lan", "local", "internal" ]
 ```
 
 - `persistent` is loaded at startup, written every five minutes and on clean
@@ -113,8 +147,26 @@ timeout = 5        # optional, seconds per upstream attempt
   `hickory-proto`.  Secure answers get the AD bit; insecure (unsigned) zones
   are accepted with AD clear; bogus answers are rejected with SERVFAIL.  A
   client that sets CD is trusted to validate by itself and bypasses local
-  checking.  `allow` only requests DNSSEC records when the client sets DO, and
-  `off` strips them.
+  checking.  `strict` is the same but ignores CD, so clients cannot opt out.
+  `allow` only requests DNSSEC records when the client sets DO, and `off`
+  strips them.
+- `[server.access]` filters clients by IPv4/IPv6 CIDR before any protocol
+  handshake.  `deny` takes precedence; when `allow` is non-empty only matching
+  addresses are served.
+- `[server.rate_limit]` uses a bucket per client IP.  Once `max_clients`
+  buckets are active, new addresses use a shared global fallback bucket; active
+  buckets are never cleared wholesale.
+- `max_upstream_global` and `max_upstream_per_client` bound concurrent upstream
+  resolutions.  Exhaustion returns SERVFAIL rather than queueing without limit.
+- `rebinding = true` turns upstream answers that map a public name to a private,
+  loopback or link-local address into NXDOMAIN.  `rebinding_exceptions` lists
+  private DNS zones (and their subdomains) that may return private addresses.
+- `[server.limits]` bounds question, answer, authority, additional and total
+  record counts before a message is processed or cached.  `max_rewrite_depth`
+  bounds local CNAME rewrite chains.
+- `[server.query_log]` controls per-query log lines.  Setting `enabled = false`
+  suppresses them; `client_ips = false` and `query_names = false` redact those
+  fields independently.
 - `cache.ttl` and `cache.nx` are fixed lifetimes: a positive answer is cached
   for `ttl` seconds and a negative one for `nx` seconds, regardless of the TTL
   returned by the upstream.  Stored record TTLs are rewritten to that value and
@@ -271,6 +323,9 @@ For service-specific log settings, see [doc/distros.md](doc/distros.md).
   answer and authority RRset is secure.  Unsigned zones are accepted without
   AD; bogus signatures are replaced with SERVFAIL.  Clients that set CD opt out
   of local validation and receive the raw response.
+- `strict` — like `enforce`, but the client CD bit is ignored.  Every answer is
+  validated locally, including answers for clients that request checking
+  disabled.
 
 Local validation queries DNSKEY, DS and NSEC records through the normal upstream
 selection, so the configured resolvers only need to return signed data.  They
@@ -388,11 +443,17 @@ local hosts address or PTR record always wins.
 - When a DoT or DoQ hostname resolves to several addresses, each address gets a
   share of the configured timeout.  An unreachable IPv6 address therefore
   cannot consume the whole budget and block failover to IPv4.
-- Responses are accepted only when the ID, opcode and question match.
-- Upstream DoH requests always use POST with `Content-Type: application/dns-message`.
-- DoH upstream responses are streamed and rejected as soon as they exceed the
-  64 KiB DNS message limit, so a hostile server cannot make the process buffer
-  an unbounded body.
+- Responses are accepted only when the ID, opcode and question match.  A
+  mismatched or spoofed upstream response is rejected instead of cached.
+- HTTP/1 header reads, complete HTTP requests and DoH connection lifetimes are
+  bounded, and `[server.doh] max_concurrent_streams` caps HTTP/2 streams.
+- Upstream DoH and DoH3 requests always use POST with
+  `Content-Type: application/dns-message`.
+- DoH and DoH3 upstream responses are streamed and rejected as soon as they
+  exceed the 64 KiB DNS message limit, so a hostile server cannot make the
+  process buffer an unbounded body.
+- DoH3 uses QUIC with TLS 1.3 and the `h3` ALPN token.  Connections are pooled
+  and multiplexed like DoQ.
 - The server advertises a 1232-byte EDNS payload upstream and truncates UDP
   responses to the client's advertised size (512 bytes without EDNS).  DoT, DoQ
   and DoH responses are never truncated.
@@ -407,7 +468,10 @@ local hosts address or PTR record always wins.
   default; enable it on any untrusted or public-facing listener.
 - DNS messages, DoH bodies, cached entries, snapshots and upstream DoH bodies
   all have hard size limits.  TCP, DoT, DoH, DoQ and upstream attempts have
-  timeouts.
+  timeouts.  `[server.limits]` also bounds record counts per message.
+- Snapshot writes and reads are performed relative to a pinned directory
+  descriptor with `O_NOFOLLOW`, `O_EXCL` and `renameat`, so a symlink or a
+  directory swap cannot redirect the operation.
 - These bounds protect memory and CPU, but no application-level limit can stop
   a volumetric flood.  For an internet-facing resolver also use a firewall,
   provider DDoS protection, and OS-level connection/rate limits.

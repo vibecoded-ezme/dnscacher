@@ -18,15 +18,42 @@ port = 53
 # 0 disables the per-IP cap.
 max_connections_per_ip = 64
 
+# Optional client address filter, in IPv4 or IPv6 CIDR form.  deny wins over
+# allow; an empty allow list permits every address that is not denied.
+# [server.access]
+# allow = [ "10.0.0.0/8", "2001:db8::/32" ]
+# deny = [ "10.9.0.0/16" ]
+
 # Optional per-client-IP token bucket.  qps = 0 disables rate limiting and
 # burst defaults to qps.  Over-limit UDP queries are dropped, TCP/DoT/DoQ
-# queries get REFUSED, and DoH requests get HTTP 429.
+# queries get REFUSED, and DoH requests get HTTP 429.  When max_clients
+# buckets are active, new clients use a shared global fallback bucket; the
+# existing per-client buckets are not cleared.
 [server.rate_limit]
 qps = 20
 burst = 40
+max_clients = 65_536
+global_qps = 10   # defaults to qps
+global_burst = 20 # defaults to global_qps
 
-# Optional DNS over TLS (RFC 7858), DNS over QUIC (RFC 9250) and DNS over
-# HTTPS (RFC 8484) listeners.  They share the cache, hosts files and rewrites
+# Bounds on message complexity and local rewrite-chain depth.
+# [server.limits]
+# max_queries = 1
+# max_answers = 1_024
+# max_authorities = 256
+# max_additionals = 256
+# max_records = 2_048
+# max_rewrite_depth = 8
+
+# Privacy controls for per-query log lines.  enabled = false suppresses them;
+# the other two fields redact client addresses and query names independently.
+# [server.query_log]
+# enabled = true
+# client_ips = true
+# query_names = true
+
+# Optional DNS over TLS (RFC 7858), DNS over QUIC (RFC 9250), DNS over HTTPS
+# (RFC 8484) and DNS over HTTPS/3 (HTTP/3) listeners.  They share the cache, hosts files and rewrites
 # with the plain server.  Point `--check` at the config after setting these up;
 # it validates the key pair.
 #
@@ -45,27 +72,43 @@ burst = 40
 # path = "/dns-query"
 # cert = "/etc/dnscacher/tls/cert.pem"
 # key = "/etc/dnscacher/tls/key.pem"
+# max_concurrent_streams = 100 # HTTP/2 streams per connection; 0 = default
+# request_timeout = 10         # seconds for one request, including its body
+# connection_timeout = 300     # maximum lifetime of one DoH connection
+#
+# [server.doh3]
+# port = 443
+# path = "/dns-query"
+# cert = "/etc/dnscacher/tls/cert.pem"
+# key = "/etc/dnscacher/tls/key.pem"
+# max_concurrent_streams = 100 # QUIC bidirectional streams per connection
+# request_timeout = 10         # seconds for one HTTP/3 request
+# connection_timeout = 300     # maximum lifetime of one HTTP/3 connection
 
 [dns]
 priority = "order" # order, round-robin, random, all
-dnssec = "allow"   # off, allow, enforce (enforce validates the chain locally)
+dnssec = "allow"   # off, allow, enforce, strict (strict ignores client CD), strict (strict ignores client CD)
 hosts = [ '/etc/hosts', '/etc/hosts.deny' ]
 # AdGuard-style `$dnsrewrite` rules for redirecting or overriding names.
 # rules = [ '/etc/dnscacher.rules' ]
 deny = "nx"        # nx/nxdomain, zero, loopback/loop, ip, or { ip = { ... } }
 # timeout = 5      # seconds per upstream attempt
+# max_upstream_global = 1_024    # simultaneous resolutions, all clients
+# max_upstream_per_client = 64   # simultaneous resolutions per client
+# rebinding = true               # block public names that answer with private IPs
+# rebinding_exceptions = [ "home.arpa", "lan", "local", "internal" ]
 
 # Only use this server for nintendowifi.net and its subdomains.
 [dns.1]
 ipv4 = [ "95.217.77.181" ]
 domains = [ "nintendowifi.net" ]
 
-# Every table can hold several transports, tried as DoQ, DoT, DoH, IPv6, IPv4
-# by default.  DoT/DoQ/DoH hostnames are resolved to the ipv4/ipv6 addresses of
+# Every table can hold several transports, tried as DoQ, DoH3, DoT, DoH, IPv6,
+# IPv4 by default.  DoT/DoQ/DoH hostnames are resolved to the ipv4/ipv6 addresses of
 # the same table first, then via the system resolver.  The defaults are port 53
 # for plain DNS, 853 for DoT and DoQ, and 443 for DoH; use an inline table or a
 # nested [dns.N.ipv4] table when a non-default port is needed.
-# order = [ "doq", "dot", "doh", "ipv6", "ipv4" ] # default
+# order = [ "doq", "doh3", "dot", "doh", "ipv6", "ipv4" ] # default
 
 [dns.2]
 ipv4 = [ "1.1.1.1", "1.0.0.1" ]
@@ -78,3 +121,7 @@ doh = "https://cloudflare-dns.com/dns-query"
 # [dns.3]
 # ipv4 = [ "94.140.14.14" ]
 # doq = "dns.adguard-dns.com"
+#
+# DoH3 upstream over HTTP/3.  Must be an https URL.
+# [dns.4]
+# doh3 = "https://dns.google/dns-query"
