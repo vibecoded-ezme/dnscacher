@@ -15,7 +15,7 @@ jobs:
     name: Reproducible signed release
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -53,12 +53,12 @@ jobs:
           cat SHA256SUMS
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: 'dnscacher-*.tar.gz'
 
       - name: Sign artifacts with Sigstore
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@v4
       - run: |
           set -euo pipefail
           archive=$(ls dnscacher-*-x86_64-unknown-linux-musl.tar.gz)
