@@ -6,7 +6,7 @@
 # The service is installed but not enabled automatically.
 
 pkgname=dnscacher-runit
-pkgver=0.6.0
+pkgver=0.6.66
 pkgrel=1
 pkgdesc='runit service scripts for dnscacher'
 arch=('any')

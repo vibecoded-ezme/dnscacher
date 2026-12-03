@@ -1,3 +1,18 @@
+dnscacher (0.6.66) unstable; urgency=medium
+
+  * Enable conservative per-client rate limiting by default.
+  * Improve RRL bucket exhaustion with idle cleanup and bounded eviction.
+  * Classify rebinding addresses using the IANA special-purpose registries.
+  * Restrict DNSSEC proof records to their zone apex and wildcard ancestors.
+  * Add cache-poisoning and UDP source-spoofing regression tests.
+  * Disable per-query logging by default and add client-prefix anonymization.
+  * Log upstream health transitions after repeated failures and recovery.
+  * Cap priority = "all" endpoints and concurrent attempts.
+  * Add raw-packet and DNSSEC fuzz targets plus QUIC/HTTP3 stress tests.
+  * Add CI security checks and reproducible signed release workflows.
+
+ -- ez-me <66479626+ez-me@users.noreply.github.com>  Wed, 02 Dec 2026 00:00:00 +0000
+
 dnscacher (0.6.0) unstable; urgency=medium
 
   * Preserve DNSSEC fallback-cache policy across validation and bound its

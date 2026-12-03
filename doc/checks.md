@@ -120,6 +120,8 @@ input:
 | `hosts` | `/etc/hosts`-style files |
 | `rules` | AdGuard-style rewrite rules |
 | `doh_query` | DoH `?dns=` query parameters |
+| `raw_packet` | raw DNS packets through parsing, bailiwick filtering and truncation |
+| `dnssec` | DNSKEY/RRSIG signature verification and DNSSEC record parsing |
 
 List the available targets:
 
@@ -135,6 +137,8 @@ cargo fuzz run -s none snapshot
 cargo fuzz run -s none hosts
 cargo fuzz run -s none rules
 cargo fuzz run -s none doh_query
+cargo fuzz run -s none raw_packet
+cargo fuzz run -s none dnssec
 ```
 
 For coverage-guided fuzzing with AddressSanitizer, use a nightly toolchain and
@@ -164,6 +168,31 @@ The fuzz crate can also be type-checked without running a campaign:
 ```sh
 cargo check --manifest-path fuzz/Cargo.toml
 ```
+
+## DoQ and DoH3 stress tests
+
+`scripts/stress-quic.sh` runs concurrent DoQ and DoH3 queries against a running
+server.  It requires `kdig` for DoQ and an HTTP/3-enabled `curl` for DoH3:
+
+```sh
+# host, DoQ port, DoH3 port, requests, parallelism
+scripts/stress-quic.sh 127.0.0.1 8853 8443 500 32
+
+# With a private test certificate:
+CERT=/etc/dnscacher/tls/cert.pem \
+  scripts/stress-quic.sh 127.0.0.1 8853 8443 500 32
+```
+
+The script exits non-zero if any request fails.  Use a high request count and
+parallelism on a staging deployment to look for stream, connection or timeout
+regressions.
+
+## Automated CI
+
+GitHub Actions runs `.github/workflows/ci.yml` for formatting, clippy, tests,
+`cargo audit`, `cargo deny check` and fuzz target type-checking.  GitLab CI uses
+`.gitlab-ci.yml` for the same checks.  The tag-triggered release workflow is
+documented in [release.md](release.md).
 
 ## Full pre-commit / CI check
 

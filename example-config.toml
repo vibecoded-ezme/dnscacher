@@ -27,11 +27,11 @@ max_connections_per_ip = 64
 # allow = [ "10.0.0.0/8", "2001:db8::/32" ]
 # deny = [ "10.9.0.0/16" ]
 
-# Optional per-client-IP token bucket.  qps = 0 disables rate limiting and
-# burst defaults to qps.  Over-limit UDP queries are dropped, TCP/DoT/DoQ
-# queries get REFUSED, and DoH/DoH3 requests get HTTP 429.  When max_clients
-# buckets are active, new clients use a shared global fallback bucket; the
-# existing per-client buckets are not cleared.
+# Per-client-IP token bucket.  Enabled by default (50 qps, burst = qps);
+# qps = 0 disables it and burst defaults to qps.  Over-limit UDP queries are
+# dropped, TCP/DoT/DoQ queries get REFUSED, and DoH/DoH3 requests get HTTP 429.
+# When max_clients buckets are active, new clients use a shared global fallback
+# bucket; the existing per-client buckets are not cleared.
 [server.rate_limit]
 qps = 20
 burst = 40
@@ -51,12 +51,15 @@ rrl_burst = 40
 # max_records = 2_048
 # max_rewrite_depth = 8
 
-# Privacy controls for per-query log lines.  enabled = false suppresses them;
-# the other two fields redact client addresses and query names independently.
+# Privacy controls for per-query log lines.  Per-query logging is disabled by
+# default; client_ips/query_names redact those fields independently.  The
+# optional prefixes log a client network instead of the full address.
 # [server.query_log]
 # enabled = true
 # client_ips = true
 # query_names = true
+# client_prefix_v4 = 24
+# client_prefix_v6 = 56
 
 # Optional DNS over TLS (RFC 7858), DNS over QUIC (RFC 9250), DNS over HTTPS
 # (RFC 8484) and DNS over HTTPS/3 (HTTP/3) listeners.  They share the cache, hosts files and rewrites
@@ -93,7 +96,8 @@ rrl_burst = 40
 
 [dns]
 priority = "order" # order, round-robin, random, all
-                   # "all" queries every endpoint on a cache miss: trusted local networks only
+                   # "all" queries every endpoint on a cache miss: trusted local
+                   # networks only, at most 32 endpoints, non-zero upstream limits
 dnssec = "enforce" # off, allow, enforce, strict (strict ignores client CD)
 hosts = [ '/etc/hosts', '/etc/hosts.deny' ]
 # AdGuard-style `$dnsrewrite` rules for redirecting or overriding names.

@@ -29,10 +29,14 @@ persists its cache across restarts.
 - Per-client-IP token-bucket rate limiting with a shared global fallback when
   the per-client table is full, UDP response rate limiting (RRL), and global
   and per-client upstream limits.
-- DNS rebinding protection with configurable private-zone exceptions.
+- IANA special-purpose address classification for DNS rebinding protection,
+  with configurable private-zone exceptions.
 - Fallback upstream answers are not cached by default, preventing cache
   poisoning from a compromised secondary resolver.
-- Per-query logging privacy controls and configurable DNS complexity limits.
+- Upstream health transition logging after repeated failures and recovery.
+- Per-query logging disabled by default, with independent client/name
+  redaction and client-network prefix anonymization.
+- Configurable DNS complexity limits.
 - EDNS(0) with a 1232-byte upstream payload and UDP truncation for plain clients.
 - Query/response matching to reject spoofed or mismatched upstream answers.
 - systemd, OpenRC, dinit, runit and s6 service definitions, plus packages for
@@ -61,11 +65,12 @@ Copy `example-config.toml` to `/etc/dnscacher.toml` for a system-wide setup.
 | Document | Contents |
 |----------|----------|
 | [doc/build.md](doc/build.md) | building, static musl, CLI options, cache purging |
-| [doc/checks.md](doc/checks.md) | formatting, clippy, tests, audits, dependency policy and fuzzing |
+| [doc/checks.md](doc/checks.md) | formatting, clippy, tests, audits, dependency policy, fuzzing and stress tests |
 | [doc/dot-doh.md](doc/dot-doh.md) | DoT/DoQ/DoH listeners, TLS certificates, client examples |
 | [doc/upstreams.md](doc/upstreams.md) | upstream routing, failover, cache policy, bootstrap |
 | [doc/security.md](doc/security.md) | ACLs, rate limiting, DNSSEC, rebinding, hardening |
 | [doc/distros.md](doc/distros.md) | systemd, OpenRC, dinit, runit and s6 services; distro packages |
+| [doc/release.md](doc/release.md) | reproducible builds, Sigstore signing and release verification |
 | [example-config.toml](example-config.toml) | complete annotated configuration |
 
 ## Configuration
@@ -94,9 +99,9 @@ max_connections_per_ip = 64            # simultaneous TCP/DoT/DoH/DoQ; 0 disable
 allow = [ "10.0.0.0/8", "2001:db8::/32" ]
 deny = [ "10.9.0.0/16" ]
 
-# Optional per-client-IP rate limit.  qps = 0 (the default) disables it;
-# burst defaults to qps.  When max_clients buckets are active, new clients
-# share the global fallback bucket instead of resetting everyone's allowance.
+# Per-client-IP rate limit.  Enabled by default at 50 qps (burst = qps);
+# qps = 0 disables it.  When max_clients buckets are active, new clients share
+# the global fallback bucket instead of resetting everyone's allowance.
 [server.rate_limit]
 qps = 20
 burst = 40
@@ -116,11 +121,14 @@ max_additionals = 256
 max_records = 2_048
 max_rewrite_depth = 8
 
-# Privacy controls for query log lines.
+# Privacy controls for query log lines.  Disabled by default; enable only when
+# needed and consider redaction or a client network prefix.
 [server.query_log]
 enabled = true
 client_ips = true
 query_names = true
+# client_prefix_v4 = 24
+# client_prefix_v6 = 56
 
 # Optional DoT, DoQ, DoH and DoH3 listeners are configured as [server.dot],
 # [server.doq], [server.doh] and [server.doh3]; see doc/dot-doh.md.
@@ -148,10 +156,11 @@ tls_ca_file = "/etc/dnscacher/upstream-ca.pem" # optional private upstream CA
   size before decoding.
 - `control` is a Unix socket (created with mode `0600`) that accepts purge
   commands from the same binary.  See [Purging the cache](doc/build.md#purging-the-cache).
-- `[server.rate_limit]` is a token bucket keyed by client IP.  `qps` is the
-  sustained query rate and `burst` the maximum short-term burst.  When a client
-  exceeds it, UDP queries are dropped, TCP/DoT/DoQ queries receive REFUSED, and
-  DoH/DoH3 requests receive HTTP 429.  Set `qps = 0` to disable limiting.
+- `[server.rate_limit]` is a token bucket keyed by client IP.  It is enabled
+  by default at 50 qps with `burst = qps`; `qps` is the sustained query rate and
+  `burst` the maximum short-term burst.  When a client exceeds it, UDP queries
+  are dropped, TCP/DoT/DoQ queries receive REFUSED, and DoH/DoH3 requests
+  receive HTTP 429.  Set `qps = 0` to disable limiting.
 - `max_connections_per_ip` caps simultaneous TCP, DoT, DoH, DoQ and DoH3
   connections from one address (default 64).  Set it to 0 to disable the cap.
   This keeps a single client from occupying every connection slot.
@@ -171,7 +180,9 @@ tls_ca_file = "/etc/dnscacher/upstream-ca.pem" # optional private upstream CA
   buckets are never cleared wholesale.
 - UDP response rate limiting (`rrl`, enabled by default) groups identical
   answers by client network and question.  Over-limit UDP replies are truncated
-  so clients retry over TCP, which limits spoofed-source amplification.
+  so clients retry over TCP, which limits spoofed-source amplification.  When
+  the RRL bucket table is full, idle buckets are removed and a slice of the
+  remaining buckets is evicted to keep new clients on their own buckets.
 - `max_upstream_global` and `max_upstream_per_client` bound concurrent upstream
   resolutions.  Exhaustion returns SERVFAIL rather than queueing without limit.
 - With `priority = "order"`, answers identified as coming from a fallback
@@ -179,8 +190,11 @@ tls_ca_file = "/etc/dnscacher/upstream-ca.pem" # optional private upstream CA
   Secure DNSSEC answers whose origin cannot be tracked may still be cached,
   because local validation makes them safe.  This stops a compromised fallback
   from poisoning the shared cache.
-- `rebinding = true` turns upstream answers that map a public name to a private,
-  loopback, link-local, multicast or reserved address into NXDOMAIN.
+- `rebinding = true` turns upstream answers that map a public name to a
+  non-global address into NXDOMAIN.  The check follows the IANA special-purpose
+  IPv4 and IPv6 registries, including private, loopback, link-local, shared,
+  documentation, benchmark, multicast, reserved and transition ranges
+  (6to4/Teredo/NAT64, with embedded IPv4 classification).
   `rebinding_exceptions` lists private DNS zones (and their subdomains) that may
   return private addresses.  While rebinding protection is enabled, upstream
   null answers are not rewritten to a private/loopback `deny` target (such as
@@ -190,12 +204,16 @@ tls_ca_file = "/etc/dnscacher/upstream-ca.pem" # optional private upstream CA
   record counts before a message is processed or cached.  `max_rewrite_depth`
   bounds local CNAME rewrite chains.
 - Upstream answers are filtered to the query's bailiwick before caching, so an
-  upstream cannot inject unrelated answer or additional records.
+  upstream cannot inject unrelated answer or additional records.  DNSSEC proof
+  records (NSEC/NSEC3/RRSIG) are kept only for the answer's zone(s) or wildcard
+  ancestors, not for arbitrary sibling zones.
 - `[dns] tls_ca_file` adds a PEM CA bundle for private DoT/DoQ/DoH/DoH3
   upstreams.  Without it, only the public webpki roots are trusted.
-- `[server.query_log]` controls per-query log lines.  Setting `enabled = false`
-  suppresses them; `client_ips = false` and `query_names = false` redact those
-  fields independently.
+- `[server.query_log]` controls per-query log lines.  It is disabled by default;
+  set `enabled = true` to emit them.  `client_ips = false` and
+  `query_names = false` redact those fields independently, and
+  `client_prefix_v4`/`client_prefix_v6` log a masked client network instead of
+  the full address.
 - `cache.ttl` and `cache.nx` are fixed lifetimes: a positive answer is cached
   for `ttl` seconds and a negative one for `nx` seconds, regardless of the TTL
   returned by the upstream.  This is deliberate but security-relevant: a
@@ -322,7 +340,9 @@ Priority strategies:
 - `all` — query every matching endpoint (up to eight concurrently) and use the
   first good answer.  SERVFAIL/REFUSED/FORMERR/NOTIMP responses do not count as
   success.  This still multiplies every cache miss across the configured
-  endpoints, so use it only on local networks with trusted clients.
+  endpoints, so use it only on local networks with trusted clients.  It is
+  limited to 32 configured endpoints and requires non-zero
+  `max_upstream_global`/`max_upstream_per_client`.
 
 ### Checking which upstream answered
 
@@ -349,6 +369,9 @@ DEBUG upstream response peer=127.0.0.1:43630 name=example.org. query_type=A upst
 `upstream_table` is the `[dns.N]` table from the config and `transport` is the
 exact endpoint that answered.  A cache hit logs `cache hit` instead, because no
 upstream was contacted.
+
+Upstream health transitions are logged too: after three consecutive failures a
+table is marked unhealthy, and the first success logs `upstream recovered`.
 
 For service-specific log settings, see [doc/distros.md](doc/distros.md).
 
@@ -530,8 +553,8 @@ checklist.
 - Per-client ACLs and rate limits key on the source IP.  UDP source addresses
   can be spoofed, so they are not an authentication boundary; use network
   filtering/BCP 38 as well.
-- `[server.rate_limit]` remains disabled by default because a sensible rate
-  depends on the deployment.  Enable it for any public listener.
+- `[server.rate_limit]` is enabled by default at 50 qps.  Tune it for the
+  deployment and keep it enabled on any public listener.
 - UDP response rate limiting is enabled by default (`rrl = true`).  It limits
   repeated identical answers per client network and question, truncating
   over-limit UDP replies so clients retry over TCP.  Tune `rrl_qps`/`rrl_burst`

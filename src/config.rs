@@ -25,6 +25,8 @@ const DEFAULT_DOH_PORT: u16 = 443;
 const DEFAULT_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
 const DEFAULT_RATE_LIMIT_MAX_CLIENTS: usize = 65_536;
+const DEFAULT_RATE_LIMIT_QPS: u32 = 50;
+const MAX_ALL_ENDPOINTS: usize = 32;
 const DEFAULT_MAX_UPSTREAM_GLOBAL: usize = 1_024;
 const DEFAULT_MAX_UPSTREAM_PER_CLIENT: usize = 64;
 const DEFAULT_DOH_MAX_CONCURRENT_STREAMS: u32 = 100;
@@ -199,6 +201,22 @@ impl Config {
         if self.dns.max_upstream_global > 0 && self.dns.max_upstream_per_client == 0 {
             bail!("[dns] max_upstream_per_client must be greater than zero when max_upstream_global is set");
         }
+        if self
+            .server
+            .query_log
+            .client_prefix_v4
+            .is_some_and(|prefix| prefix > 32)
+        {
+            bail!("[server.query_log] client_prefix_v4 must be between 0 and 32");
+        }
+        if self
+            .server
+            .query_log
+            .client_prefix_v6
+            .is_some_and(|prefix| prefix > 128)
+        {
+            bail!("[server.query_log] client_prefix_v6 must be between 0 and 128");
+        }
         for domain in &self.dns.rebinding_exceptions {
             normalize_domain(domain)
                 .with_context(|| format!("invalid [dns] rebinding_exceptions entry {domain:?}"))?;
@@ -237,6 +255,19 @@ impl Config {
         let upstreams = self.dns.build_upstreams()?;
         if upstreams.is_empty() && self.dns.hosts.is_empty() {
             bail!("no upstream DNS servers and no hosts files configured");
+        }
+        if self.dns.priority == Priority::All {
+            if upstreams.len() > MAX_ALL_ENDPOINTS {
+                bail!(
+                    "[dns] priority = \"all\" supports at most {MAX_ALL_ENDPOINTS} upstream endpoints (found {})",
+                    upstreams.len()
+                );
+            }
+            if self.dns.max_upstream_global == 0 || self.dns.max_upstream_per_client == 0 {
+                bail!(
+                    "[dns] priority = \"all\" requires non-zero max_upstream_global and max_upstream_per_client"
+                );
+            }
         }
 
         Ok(())
@@ -493,30 +524,44 @@ impl LimitsConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct QueryLogConfig {
-    /// Set to false to suppress per-query log lines entirely.
+    /// Set to true to enable per-query log lines.  Disabled by default so
+    /// query names and client addresses are not logged unless requested.
     pub enabled: bool,
     /// Set to false to replace client addresses with `<redacted>`.
     pub client_ips: bool,
     /// Set to false to replace query names with `<redacted>`.
     pub query_names: bool,
+    /// Optional IPv4 prefix length for logging, for example 24 to log the
+    /// client network instead of the full address.
+    pub client_prefix_v4: Option<u8>,
+    /// Optional IPv6 prefix length for logging, for example 56.
+    pub client_prefix_v6: Option<u8>,
 }
 
 impl Default for QueryLogConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             client_ips: true,
             query_names: true,
+            client_prefix_v4: None,
+            client_prefix_v6: None,
         }
     }
 }
 
 impl QueryLogConfig {
     pub fn client(&self, peer: std::net::SocketAddr) -> String {
-        if self.enabled && self.client_ips {
-            peer.to_string()
-        } else {
-            "<redacted>".to_string()
+        if !self.enabled || !self.client_ips {
+            return "<redacted>".to_string();
+        }
+        let prefix = match peer.ip() {
+            std::net::IpAddr::V4(_) => self.client_prefix_v4,
+            std::net::IpAddr::V6(_) => self.client_prefix_v6,
+        };
+        match prefix {
+            Some(prefix) => mask_ip(peer.ip(), prefix).to_string(),
+            None => peer.to_string(),
         }
     }
 
@@ -607,7 +652,8 @@ pub struct RateLimitConfig {
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
-            qps: 0,
+            qps: DEFAULT_RATE_LIMIT_QPS,
+            // Zero means "same as qps" (50 by default).
             burst: 0,
             max_clients: DEFAULT_RATE_LIMIT_MAX_CLIENTS,
             global_qps: 0,
@@ -819,6 +865,29 @@ impl Doh3Config {
             &server.address
         } else {
             &self.address
+        }
+    }
+}
+
+fn mask_ip(address: std::net::IpAddr, prefix: u8) -> std::net::IpAddr {
+    match address {
+        std::net::IpAddr::V4(address) => {
+            let prefix = prefix.min(32);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from(address) & mask))
+        }
+        std::net::IpAddr::V6(address) => {
+            let prefix = prefix.min(128);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(u128::from(address) & mask))
         }
     }
 }
@@ -1909,6 +1978,7 @@ ipv4 = [ "1.1.1.1" ]
         let config: Config = toml::from_str(
             r#"
 [server.rate_limit]
+qps = 0
 burst = 25
 
 [dns.1]
@@ -2023,6 +2093,7 @@ ipv4 = [ "1.1.1.1" ]
         let config: Config = toml::from_str(
             r#"
 [server.rate_limit]
+qps = 0
 global_qps = 10
 
 [dns.1]
@@ -2036,7 +2107,10 @@ ipv4 = [ "1.1.1.1" ]
     #[test]
     fn query_log_privacy_controls_redact_fields() {
         let peer = "192.0.2.1:5300".parse().unwrap();
-        let full = QueryLogConfig::default();
+        let full = QueryLogConfig {
+            enabled: true,
+            ..QueryLogConfig::default()
+        };
         assert_eq!(full.client(peer), "192.0.2.1:5300");
         assert_eq!(full.name("example.com."), "example.com.");
 
@@ -2044,14 +2118,25 @@ ipv4 = [ "1.1.1.1" ]
             enabled: true,
             client_ips: false,
             query_names: false,
+            ..QueryLogConfig::default()
         };
         assert_eq!(redacted.client(peer), "<redacted>");
         assert_eq!(redacted.name("example.com."), "<redacted>");
 
-        let disabled = QueryLogConfig {
-            enabled: false,
+        let prefixed = QueryLogConfig {
+            enabled: true,
+            client_prefix_v4: Some(24),
+            client_prefix_v6: Some(56),
             ..QueryLogConfig::default()
         };
+        assert_eq!(prefixed.client(peer), "192.0.2.0");
+        assert_eq!(
+            prefixed.client("[2001:db8:abcd:1234::1]:5300".parse().unwrap()),
+            "2001:db8:abcd:1200::"
+        );
+
+        // Disabled by default: sensitive fields are redacted.
+        let disabled = QueryLogConfig::default();
         assert_eq!(disabled.client(peer), "<redacted>");
         assert_eq!(disabled.name("example.com."), "<redacted>");
     }

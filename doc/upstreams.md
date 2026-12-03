@@ -184,7 +184,9 @@ Shuffle the candidate list for every query, then try sequentially.
 Query every matching endpoint, up to eight concurrently, and use the first good
 answer.  SERVFAIL, REFUSED, FORMERR and NOTIMP do not count as success; the
 remaining tasks are cancelled when a good answer arrives.  This gives low
-latency but still sends every cache miss to every matching resolver.
+latency but still sends every cache miss to every matching resolver.  The mode
+accepts at most 32 configured endpoints and requires non-zero
+`max_upstream_global`/`max_upstream_per_client`.
 
 > **Warning:** `priority = "all"` multiplies outbound traffic and TLS/QUIC work
 > by the number of configured endpoints (capped at eight concurrent attempts).  Use it only on local networks with
@@ -278,6 +280,13 @@ tls_ca_file = "/etc/dnscacher/upstream-ca.pem"
 
 This is CA-based validation, not certificate pinning.  A certificate that
 chains to a public CA for the configured hostname is still accepted.
+
+## Upstream health monitoring
+
+Each table tracks successes, failures and consecutive failures.  After three
+consecutive failures dnscacher logs `upstream marked unhealthy`; the next
+success logs `upstream recovered`.  This is observability only and does not
+change selection or disable the table.
 
 ## Debugging upstream selection
 

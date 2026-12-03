@@ -66,8 +66,8 @@ global_burst = 20
 - Over-limit UDP queries are dropped; TCP/DoT/DoQ receive REFUSED and
   DoH/DoH3 receive HTTP 429.
 
-The limiter is disabled by default because a useful rate depends on the
-deployment.  Enable it on any untrusted listener.
+The limiter is enabled by default at 50 qps with a burst equal to `qps`.
+Tune it for the deployment and keep it enabled on any untrusted listener.
 
 ### UDP response rate limiting (RRL)
 
@@ -88,7 +88,10 @@ rrl_burst = 40
 - TCP, DoT, DoQ, DoH and DoH3 answers are not RRL-limited.
 - `rrl_qps = 0` or `rrl = false` disables it.
 
-RRL reduces amplification; it does not eliminate it.  Keep response sizes
+When the RRL bucket table is full, idle buckets are removed and a slice of the
+remaining buckets is evicted, so new clients keep their own buckets instead of
+all sharing one global bucket.  RRL reduces amplification; it does not
+eliminate it.  Keep response sizes
 reasonable and use network-level filtering against spoofed sources.
 
 ### Connection and upstream limits
@@ -103,9 +106,9 @@ reasonable and use network-level filtering against spoofed sources.
 - `[server.doh] max_concurrent_streams` caps HTTP/2 streams per connection
   (`0` uses 100); `[server.doh3]` has the equivalent QUIC stream cap.
 - `priority = "all"` queries every configured endpoint on each cache miss (up
-  to eight concurrently).  It is intended for local networks with trusted
-  clients only; a public listener should use `order`, `round-robin` or
-  `random`.
+  to eight concurrently; at most 32 endpoints; non-zero upstream limits
+  required).  It is intended for local networks with trusted clients only; a
+  public listener should use `order`, `round-robin` or `random`.
 
 These bounds protect memory, sockets and CPU from a single client.  They do not
 make a volumetric flood harmless.
@@ -163,13 +166,22 @@ Local validation needs DNSKEY, DS and NSEC records from upstreams.  The
 configured resolvers do not have to validate themselves, but they must return
 signed data rather than stripping it.
 
+## Upstream health monitoring
+
+Each upstream table tracks successes, failures and consecutive failures.  After
+three consecutive failures dnscacher logs a warning and marks the table
+unhealthy; the first subsequent success logs `upstream recovered`.  This is
+observability only: it does not disable an upstream or change selection.
+
 ## Cache poisoning defenses
 
 - **Response matching.**  A response must match the query ID, opcode and
   question.  Mismatched or spoofed responses are rejected and not cached.
 - **Bailiwick filtering.**  Answer, authority and additional records outside
-  the query's bailiwick are removed before caching.  DNSSEC proof records
-  (SOA, NS, DS, DNSKEY, NSEC, NSEC3, RRSIG) needed by the validator are kept.
+  the query's bailiwick are removed before caching.  SOA/NS/DS/DNSKEY records
+  are kept only for the queried names and their ancestors.  NSEC/NSEC3/RRSIG
+  records are additionally kept for sibling names inside the inferred zone apex
+  or for wildcard ancestors, but not for unrelated zones.
 - **Fallback cache suppression.**  In `priority = "order"`, answers from a
   non-primary table are served but not cached unless
   `cache_fallback_answers = true`.  A compromised fallback therefore cannot
@@ -183,10 +195,11 @@ signed data rather than stripping it.
 
 ## Rebinding protection
 
-`rebinding = true` (the default) turns a public name that answers with a
-private, loopback, link-local, shared, benchmark or reserved address into
-NXDOMAIN.  It also inspects IPv4 addresses embedded in IPv4-mapped, 6to4,
-Teredo and NAT64 IPv6 forms, so those cannot bypass the check.
+`rebinding = true` (the default) turns a public name that answers with any
+IANA special-purpose address into NXDOMAIN: private, loopback, link-local,
+shared, documentation, benchmark, multicast, reserved and transition ranges.
+IPv4 addresses embedded in IPv4-mapped, 6to4, Teredo and NAT64 forms are
+classified through the embedded address so they cannot bypass the check.
 
 `rebinding_exceptions` lists zones (and their subdomains) that may return
 private addresses.  While rebinding protection is enabled, an upstream null
@@ -210,18 +223,22 @@ the upstream response path, so they are not blocked by it.
 
 ## Query logging privacy
 
-`[server.query_log]` controls per-query lines:
+`[server.query_log]` controls per-query lines and is disabled by default:
 
 ```toml
 [server.query_log]
 enabled = true
 client_ips = true
 query_names = true
+client_prefix_v4 = 24   # log 192.0.2.0 instead of 192.0.2.42
+client_prefix_v6 = 56
 ```
 
-- `enabled = false` suppresses per-query lines entirely.
+- `enabled = false` is the default and suppresses per-query lines entirely.
 - `client_ips = false` replaces the client address with `<redacted>`.
 - `query_names = false` replaces the query name with `<redacted>`.
+- `client_prefix_v4`/`client_prefix_v6` mask the logged client address to the
+  chosen network prefix.  The port is omitted when either prefix is set.
 
 Warnings, errors and startup messages are not affected.  If query names or
 client addresses are sensitive, disable or redact them before shipping logs to
@@ -295,13 +312,16 @@ these warnings as deployment review items.
   equivalent privilege separation.
 - Bind only the addresses you need.  Prefer loopback plus LAN addresses over a
   wildcard public bind.
-- Enable `[server.rate_limit]` and keep RRL enabled on public listeners.
+- Keep `[server.rate_limit]` enabled and tuned, and keep RRL enabled on public
+  listeners.
 - Configure `[server.access]` on a LAN-only resolver.
 - Use `dnssec = "enforce"` or `"strict"` for a public validating resolver.
 - Keep `cache_fallback_answers = false` unless fallback answers are trusted.
 - Use the smallest tolerable `[cache] ttl` and `nx` values.
 - Protect TLS keys, the control socket and the cache directory.  dnscacher warns
   when a TLS private key is world-readable.
+- Keep per-query logging disabled unless needed, or enable it with client/name
+  redaction and client prefixes.
 - Point encrypted upstreams at explicit `ipv4`/`ipv6` hints to avoid a bootstrap
   loop.
 - Keep the `h3` crate and all dependencies updated; DoH3 uses pre-1.0 code.

@@ -14,6 +14,7 @@ use base64::{
 };
 use bytes::{Buf, Bytes};
 use hickory_proto::{
+    dnssec::rdata::DNSSECRData,
     op::{Edns, Message, OpCode, ResponseCode},
     rr::{
         rdata::{A, AAAA, CNAME, PTR, SOA},
@@ -323,6 +324,22 @@ impl ResponseRateLimiter {
             state
                 .buckets
                 .retain(|_, bucket| now.duration_since(bucket.updated) < RATE_BUCKET_IDLE);
+            // If eviction of idle buckets was not enough, make room by dropping
+            // a slice of the entries.  Unlike a single shared global bucket,
+            // this keeps new clients on their own buckets and prevents one
+            // spoofed-source flood from throttling everyone.
+            if state.buckets.len() >= RRL_MAX_BUCKETS {
+                let target = RRL_MAX_BUCKETS.saturating_mul(7) / 8;
+                let victims: Vec<RrlKey> = state
+                    .buckets
+                    .keys()
+                    .take(state.buckets.len().saturating_sub(target).max(1))
+                    .cloned()
+                    .collect();
+                for victim in victims {
+                    state.buckets.remove(&victim);
+                }
+            }
             state.last_cleanup = now;
         }
 
@@ -2445,7 +2462,7 @@ fn deny_response(
 /// Remove answer and additional records that are outside the query's
 /// bailiwick.  A malicious upstream could otherwise inject unrelated records
 /// that are then cached and served to other clients.
-fn sanitize_bailiwick(query_name: &str, response: &mut Message) -> usize {
+pub fn sanitize_bailiwick(query_name: &str, response: &mut Message) -> usize {
     let qname = query_name.trim_end_matches('.').to_ascii_lowercase();
     let mut allowed: HashSet<String> = HashSet::new();
     allowed.insert(qname.clone());
@@ -2478,25 +2495,66 @@ fn sanitize_bailiwick(query_name: &str, response: &mut Message) -> usize {
         allowed.contains(owner)
             || (record.record_type() == RecordType::DNAME && is_parent_domain(&qname, owner))
     });
+    // Infer the zone apex(es) relevant to this response so NSEC/NSEC3 proof
+    // records for sibling names stay, while proof records for unrelated zones
+    // are dropped.  A CNAME chain can span more than one zone.
+    let mut apexes: HashSet<String> = HashSet::new();
+    for record in &response.authorities {
+        if !matches!(record.record_type(), RecordType::SOA | RecordType::NS) {
+            continue;
+        }
+        let owner = record.name.to_ascii().to_ascii_lowercase();
+        let owner = owner.trim_end_matches('.');
+        if allowed
+            .iter()
+            .any(|name| name == owner || is_parent_domain(name, owner))
+        {
+            apexes.insert(owner.to_string());
+        }
+    }
+    // RRSIG signer names reveal the zone apex even for positive wildcard or
+    // NSEC3 proofs where no SOA/NS appears in the authority section.
+    for record in response.answers.iter().chain(response.authorities.iter()) {
+        let RData::DNSSEC(DNSSECRData::RRSIG(sig)) = &record.data else {
+            continue;
+        };
+        let signer = sig.input().signer_name.to_ascii().to_ascii_lowercase();
+        let signer = signer.trim_end_matches('.');
+        if allowed
+            .iter()
+            .any(|name| name == signer || is_parent_domain(name, signer))
+        {
+            apexes.insert(signer.to_string());
+        }
+    }
+
     let authorities_before = response.authorities.len();
     response.authorities.retain(|record| {
         let owner = record.name.to_ascii().to_ascii_lowercase();
         let owner = owner.trim_end_matches('.');
-        if allowed.contains(owner) || is_parent_domain(&qname, owner) {
+        let relevant = allowed
+            .iter()
+            .any(|name| name == owner || is_parent_domain(name, owner));
+        if relevant {
             return true;
         }
-        // Keep DNSSEC proof records and delegation metadata even when their
-        // owner is a sibling or parent of the queried name.
-        matches!(
+        // Signed proof records are valid for sibling names in the same zone,
+        // and for wildcard owners below one of the answer's zones.
+        if matches!(
             record.record_type(),
-            RecordType::SOA
-                | RecordType::NS
-                | RecordType::DS
-                | RecordType::DNSKEY
-                | RecordType::NSEC
-                | RecordType::NSEC3
-                | RecordType::RRSIG
-        )
+            RecordType::NSEC | RecordType::NSEC3 | RecordType::RRSIG
+        ) {
+            let within_zone = apexes
+                .iter()
+                .any(|apex| owner == apex || is_parent_domain(owner, apex));
+            let wildcard = owner.strip_prefix("*.").is_some_and(|base| {
+                allowed
+                    .iter()
+                    .any(|name| name == base || is_parent_domain(name, base))
+            });
+            return within_zone || wildcard;
+        }
+        false
     });
     let additionals_before = response.additionals.len();
     response.additionals.retain(|record| {
@@ -2558,25 +2616,60 @@ fn is_rebinding_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => {
             // 0.0.0.0 is handled by the null-answer policy instead.
-            !address.is_unspecified()
-                && (address.is_private()
-                    || address.is_loopback()
-                    || address.is_link_local()
-                    || address.is_multicast()
-                    || address.octets()[0] == 0
-                    || is_special_ipv4(address))
+            !address.is_unspecified() && is_special_ipv4(address)
         }
         IpAddr::V6(address) => {
-            !address.is_unspecified()
-                && (address.is_loopback()
-                    || address.is_unique_local()
-                    || address.is_unicast_link_local()
-                    || address.is_multicast()
-                    || embedded_ipv4(address)
-                        .map(|mapped| is_rebinding_address(IpAddr::V4(mapped)))
-                        .unwrap_or(false))
+            if address.is_unspecified() {
+                return false;
+            }
+            if is_special_ipv6(address) {
+                return true;
+            }
+            // IPv4-mapped and NAT64 forms borrow the IPv4 classification.
+            embedded_ipv4(address)
+                .map(|mapped| is_rebinding_address(IpAddr::V4(mapped)))
+                .unwrap_or(false)
         }
     }
+}
+
+/// IANA IPv4 special-purpose address registry.  Anything that is not global
+/// unicast is treated as unsafe for a public name.
+fn is_special_ipv4(address: std::net::Ipv4Addr) -> bool {
+    let octets = address.octets();
+    address.is_private()
+        || address.is_loopback()
+        || address.is_link_local()
+        || address.is_multicast()
+        || octets[0] == 0 // 0.0.0.0/8 "this network"
+        || (octets[0] == 100 && (64..=127).contains(&octets[1])) // 100.64.0.0/10
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0) // 192.0.0.0/24
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2) // 192.0.2.0/24
+        || (octets[0] == 192 && octets[1] == 31 && octets[2] == 196) // 192.31.196.0/24
+        || (octets[0] == 192 && octets[1] == 52 && octets[2] == 193) // 192.52.193.0/24
+        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99) // 192.88.99.0/24
+        || (octets[0] == 192 && octets[1] == 175 && octets[2] == 48) // 192.175.48.0/24
+        || (octets[0] == 198 && matches!(octets[1], 18 | 19)) // 198.18.0.0/15
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100) // 198.51.100.0/24
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113) // 203.0.113.0/24
+        || octets[0] >= 240 // 240.0.0.0/4 reserved and broadcast
+}
+
+/// IANA IPv6 special-purpose registry, plus the deprecated transition blocks.
+/// IPv4-embedding forms are classified through their embedded IPv4 address.
+fn is_special_ipv6(address: std::net::Ipv6Addr) -> bool {
+    let segments = address.segments();
+    address.is_loopback()
+        || address.is_unique_local() // fc00::/7
+        || address.is_unicast_link_local() // fe80::/10
+        || address.is_multicast() // ff00::/8
+        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0) // 100::/64
+        || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 1) // 64:ff9b:1::/48
+        || (segments[0] == 0x2001 && segments[1] <= 0x01ff) // 2001::/23
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8) // 2001:db8::/32
+        || segments[0] == 0x2002 // 2002::/16 6to4
+        || (segments[0] == 0x3fff && segments[1] <= 0x0fff) // 3fff::/20 documentation
+        || segments[0] == 0x5f00 // 5f00::/16 SRv6 SIDs
 }
 
 /// True when the deny policy would synthesize a private, loopback or otherwise
@@ -2586,20 +2679,38 @@ fn deny_mode_uses_private_address(mode: DenyMode) -> bool {
     match mode {
         DenyMode::Loopback => true,
         DenyMode::Ip { ipv4, ipv6 } => {
-            ipv4.is_some_and(|address| is_rebinding_address(IpAddr::V4(address)))
-                || ipv6.is_some_and(|address| is_rebinding_address(IpAddr::V6(address)))
+            ipv4.is_some_and(|address| is_locally_sensitive_address(IpAddr::V4(address)))
+                || ipv6.is_some_and(|address| is_locally_sensitive_address(IpAddr::V6(address)))
         }
         _ => false,
     }
 }
 
-fn is_special_ipv4(address: std::net::Ipv4Addr) -> bool {
-    let octets = address.octets();
-    // 100.64.0.0/10 (RFC 6598 shared), 198.18.0.0/15 (benchmark), and the
-    // reserved 240.0.0.0/4 range.
-    (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        || (octets[0] == 198 && matches!(octets[1], 18 | 19))
-        || octets[0] >= 240
+/// Addresses that would let an upstream-controlled name reach a local or
+/// private host.  Documentation and multicast ranges are excluded here because
+/// they are not rebinding targets for a deny sinkhole.
+fn is_locally_sensitive_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            !address.is_unspecified()
+                && (address.is_private()
+                    || address.is_loopback()
+                    || address.is_link_local()
+                    || (address.octets()[0] == 100 && (64..=127).contains(&address.octets()[1])))
+        }
+        IpAddr::V6(address) => {
+            if address.is_unspecified() {
+                return false;
+            }
+            if address.is_loopback() || address.is_unique_local() || address.is_unicast_link_local()
+            {
+                return true;
+            }
+            embedded_ipv4(address)
+                .map(|mapped| is_locally_sensitive_address(IpAddr::V4(mapped)))
+                .unwrap_or(false)
+        }
+    }
 }
 
 /// Extract an IPv4 address embedded in common IPv6 transition forms.  These
@@ -2701,6 +2812,7 @@ async fn shutdown_requested(receiver: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use hickory_proto::{
+        dnssec::rdata::{DNSSECRData, NSEC},
         op::{Message, OpCode, Query, ResponseCode},
         rr::{
             rdata::{A, AAAA, CNAME},
@@ -2964,12 +3076,20 @@ mod tests {
     }
 
     #[test]
-    fn rate_limiter_is_disabled_by_default() {
+    fn rate_limiter_is_enabled_by_default() {
         let limiter = RateLimiter::new(&crate::config::RateLimitConfig::default());
         let client: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut allowed = 0usize;
         for _ in 0..10_000 {
-            assert!(limiter.allow(client));
+            if limiter.allow(client) {
+                allowed += 1;
+            }
         }
+        assert!(allowed > 0);
+        assert!(
+            allowed < 10_000,
+            "default rate limit should reject some queries"
+        );
     }
 
     #[test]
@@ -3055,8 +3175,24 @@ mod tests {
             "127.0.0.1",
             "169.254.1.1",
             "100.64.0.1",
+            "192.0.0.9",
+            "192.0.2.1",
+            "192.31.196.1",
+            "192.52.193.1",
+            "192.88.99.1",
+            "192.175.48.1",
+            "198.51.100.1",
+            "203.0.113.1",
             "224.0.0.1",
             "0.1.2.3",
+            "100::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "2001:20::1",
+            "2002:0808:0808::",
+            "3fff::1",
+            "5f00::1",
+            "64:ff9b:1::1",
             "fc00::1",
             "ff02::1",
             "fe80::1",
@@ -3068,7 +3204,14 @@ mod tests {
                 "{private} should be private"
             );
         }
-        for public in ["0.0.0.0", "::", "1.1.1.1", "2606:4700:4700::1111"] {
+        for public in [
+            "0.0.0.0",
+            "::",
+            "1.1.1.1",
+            "8.8.8.8",
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+        ] {
             assert!(
                 !is_rebinding_address(public.parse().unwrap()),
                 "{public} should not be private"
@@ -3084,7 +3227,7 @@ mod tests {
             ipv6: None,
         }));
         assert!(!deny_mode_uses_private_address(DenyMode::Ip {
-            ipv4: Some(std::net::Ipv4Addr::new(192, 0, 2, 5)),
+            ipv4: Some(std::net::Ipv4Addr::new(93, 184, 216, 34)),
             ipv6: None,
         }));
         assert!(!deny_mode_uses_private_address(DenyMode::Zero));
@@ -3243,6 +3386,74 @@ mod tests {
         assert_eq!(sanitize_bailiwick("www.example.com.", &mut message), 0);
         assert_eq!(message.answers.len(), 3);
         assert_eq!(message.additionals.len(), 1);
+    }
+
+    #[test]
+    fn filters_out_of_zone_authority_proofs() {
+        let client = query("example.com.", RecordType::A);
+        let mut message = response(&client, vec![concrete_a()]);
+        let soa = SOA::new(
+            Name::from_ascii("ns.example.com.").unwrap(),
+            Name::from_ascii("hostmaster.example.com.").unwrap(),
+            1,
+            3600,
+            600,
+            86400,
+            60,
+        );
+        message.add_authority(Record::from_rdata(
+            Name::from_ascii("example.com.").unwrap(),
+            300,
+            RData::SOA(soa),
+        ));
+        message.add_authority(Record::from_rdata(
+            Name::from_ascii("sibling.example.com.").unwrap(),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                Name::from_ascii("next.example.com.").unwrap(),
+                [RecordType::A],
+            ))),
+        ));
+        message.add_authority(Record::from_rdata(
+            Name::from_ascii("*.example.com.").unwrap(),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                Name::from_ascii("next.example.com.").unwrap(),
+                [RecordType::A],
+            ))),
+        ));
+        message.add_authority(Record::from_rdata(
+            Name::from_ascii("unrelated.net.").unwrap(),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                Name::from_ascii("next.unrelated.net.").unwrap(),
+                [RecordType::A],
+            ))),
+        ));
+        message.add_authority(Record::from_rdata(
+            Name::from_ascii("other.net.").unwrap(),
+            300,
+            RData::SOA(SOA::new(
+                Name::from_ascii("ns.other.net.").unwrap(),
+                Name::from_ascii("hostmaster.other.net.").unwrap(),
+                1,
+                3600,
+                600,
+                86400,
+                60,
+            )),
+        ));
+
+        assert_eq!(sanitize_bailiwick("example.com.", &mut message), 2);
+        assert_eq!(message.authorities.len(), 3);
+        assert!(message.authorities.iter().any(|record| {
+            record.record_type() == RecordType::NSEC
+                && record.name == Name::from_ascii("sibling.example.com.").unwrap()
+        }));
+        assert!(message.authorities.iter().any(|record| {
+            record.record_type() == RecordType::NSEC
+                && record.name == Name::from_ascii("*.example.com.").unwrap()
+        }));
     }
 
     #[test]

@@ -41,6 +41,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "raw_packet"
+path = "fuzz_targets/raw_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dnssec"
+path = "fuzz_targets/dnssec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "doh_query"
 path = "fuzz_targets/doh_query.rs"
 test = false

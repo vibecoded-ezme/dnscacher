@@ -19,8 +19,6 @@ use std::{
 
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
-#[cfg(not(unix))]
-use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::{
     ffi::{CString, OsStr, OsString},

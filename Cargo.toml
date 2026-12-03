@@ -1,6 +1,6 @@
 [package]
 name = "dnscacher"
-version = "0.6.0"
+version = "0.6.66"
 edition = "2021"
 authors = ["ez-me <66479626+ez-me@users.noreply.github.com>"]
 description = "A caching DNS forwarder with UDP, TCP, DoT, DoQ, DoH and DoH3 server and upstreams"

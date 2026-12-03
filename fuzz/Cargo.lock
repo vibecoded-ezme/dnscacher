@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "dnscacher"
-version = "0.6.0"
+version = "0.6.66"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

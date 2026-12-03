@@ -38,7 +38,7 @@ use tokio_rustls::{
     },
     TlsConnector,
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::config::{Config, DnssecMode, Priority, Transport, Upstream};
@@ -68,8 +68,19 @@ struct Exchanger {
     h3: H3Clients,
     tls: TlsConnector,
     exchange_permits: Option<Arc<Semaphore>>,
+    health: Arc<Mutex<HashMap<String, TableHealth>>>,
     round_robin: Arc<AtomicUsize>,
 }
+
+#[derive(Default)]
+struct TableHealth {
+    successes: u64,
+    failures: u64,
+    consecutive_failures: u32,
+    down: bool,
+}
+
+const HEALTH_FAILURE_THRESHOLD: u32 = 3;
 
 /// [`DnsHandle`] adapter used by hickory's DNSSEC validator.  Every DNSKEY,
 /// DS and NSEC lookup it performs is forwarded through the normal upstream
@@ -554,6 +565,7 @@ impl Resolver {
             tls: TlsConnector::from(Arc::new(tls_config)),
             exchange_permits: (config.dns.max_upstream_global > 0)
                 .then(|| Arc::new(Semaphore::new(config.dns.max_upstream_global))),
+            health: Arc::new(Mutex::new(HashMap::new())),
             round_robin: Arc::new(AtomicUsize::new(0)),
         };
         let forward = ForwardHandle {
@@ -711,7 +723,7 @@ impl Exchanger {
             ),
             None => None,
         };
-        exchange(
+        let result = exchange(
             upstream,
             query,
             self.timeout,
@@ -720,7 +732,40 @@ impl Exchanger {
             &self.h3,
             &self.tls,
         )
-        .await
+        .await;
+        self.record_health(&upstream.table, result.is_ok());
+        result
+    }
+
+    fn record_health(&self, table: &str, success: bool) {
+        let mut health = self.health.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = health.entry(table.to_string()).or_default();
+        if success {
+            entry.successes = entry.successes.saturating_add(1);
+            entry.consecutive_failures = 0;
+            if entry.down {
+                entry.down = false;
+                info!(
+                    upstream = %table,
+                    successes = entry.successes,
+                    failures = entry.failures,
+                    "upstream recovered"
+                );
+            }
+        } else {
+            entry.failures = entry.failures.saturating_add(1);
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            if !entry.down && entry.consecutive_failures >= HEALTH_FAILURE_THRESHOLD {
+                entry.down = true;
+                warn!(
+                    upstream = %table,
+                    consecutive_failures = entry.consecutive_failures,
+                    successes = entry.successes,
+                    failures = entry.failures,
+                    "upstream marked unhealthy"
+                );
+            }
+        }
     }
 
     fn candidates(&self, name: &str) -> Vec<&Upstream> {
@@ -1690,7 +1735,7 @@ fn retryable_response(response: &Message) -> bool {
 mod tests {
     use hickory_proto::{
         op::{Message, MessageType, OpCode, Query},
-        rr::{Name, RecordType},
+        rr::{rdata::A, Name, RData, Record, RecordType},
     };
 
     use super::*;
@@ -1717,6 +1762,90 @@ mod tests {
         let query = query();
         let response = response_for(&query);
         assert!(validate_response(&query, &response).is_ok());
+    }
+
+    #[test]
+    fn fallback_answers_are_not_cached_but_secure_unknown_origin_is() {
+        let config = Config::parse(
+            r#"
+            [server]
+            address = ["127.0.0.1"]
+            [dns]
+            priority = "order"
+            cache_fallback_answers = false
+            [dns.1]
+            ipv4 = ["192.0.2.1"]
+            domains = ["example.net"]
+            [dns.2]
+            ipv4 = ["192.0.2.2"]
+            "#,
+        )
+        .expect("test config");
+        let resolver = Resolver::new(&config).expect("resolver");
+        let fallback = Upstream {
+            transport: Transport::Udp {
+                address: "192.0.2.2:53".parse().unwrap(),
+            },
+            domains: Vec::new(),
+            table: "2".to_string(),
+        };
+
+        // Table 2 is primary for example.com, but only a fallback for
+        // example.net.
+        assert!(resolver.should_cache_answer(Some(&fallback), "example.com.", false));
+        assert!(!resolver.should_cache_answer(Some(&fallback), "example.net.", false));
+        // Unknown origin: insecure answers stay uncached in order mode, but a
+        // DNSSEC-secure answer is safe to cache.
+        assert!(!resolver.should_cache_answer(None, "example.net.", false));
+        assert!(resolver.should_cache_answer(None, "example.net.", true));
+    }
+
+    #[tokio::test]
+    async fn udp_exchange_ignores_spoofed_source() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let query = query();
+        let wire = query.to_vec().unwrap();
+
+        let handle = tokio::spawn(async move { exchange_udp(upstream_addr, &wire).await });
+        let mut buffer = [0u8; 1024];
+        let (_, client) = upstream.recv_from(&mut buffer).await.unwrap();
+
+        let mut spoofed = response_for(&query);
+        spoofed.add_answer(Record::from_rdata(
+            Name::from_ascii("example.com.").unwrap(),
+            60,
+            RData::A(A::new(6, 6, 6, 6)),
+        ));
+        attacker
+            .send_to(&spoofed.to_vec().unwrap(), client)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut real = response_for(&query);
+        real.add_answer(Record::from_rdata(
+            Name::from_ascii("example.com.").unwrap(),
+            60,
+            RData::A(A::new(1, 2, 3, 4)),
+        ));
+        upstream
+            .send_to(&real.to_vec().unwrap(), client)
+            .await
+            .unwrap();
+
+        let raw = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("exchange timed out")
+            .expect("exchange task")
+            .expect("exchange result");
+        let message = Message::from_vec(&raw).unwrap();
+        assert_eq!(message.answers.len(), 1);
+        match &message.answers[0].data {
+            RData::A(address) => assert_eq!(address.0.to_string(), "1.2.3.4"),
+            other => panic!("unexpected answer {other:?}"),
+        }
     }
 
     #[test]
