@@ -58,7 +58,7 @@ jobs:
           subject-path: 'dnscacher-*.tar.gz'
 
       - name: Sign artifacts with Sigstore
-        uses: sigstore/cosign-installer@v4
+        uses: sigstore/cosign-installer@v4.1.4
       - run: |
           set -euo pipefail
           archive=$(ls dnscacher-*-x86_64-unknown-linux-musl.tar.gz)
