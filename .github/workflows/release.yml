@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    name: Reproducible signed release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set reproducible timestamp
+        run: |
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build static binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Stage reproducible archive
+        run: |
+          set -euo pipefail
+          stage="dnscacher-${VERSION}-x86_64-unknown-linux-musl"
+          mkdir -p "$stage/doc"
+          install -m755 "target/x86_64-unknown-linux-musl/release/dnscacher" "$stage/dnscacher"
+          install -m644 README.md LICENSE example-config.toml "$stage/"
+          install -m644 doc/*.md "$stage/doc/"
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" \
+              --owner=0 --group=0 --numeric-owner \
+              -cf - "$stage" | gzip -9n > "${stage}.tar.gz"
+          sha256sum "${stage}.tar.gz" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dnscacher-*.tar.gz'
+
+      - name: Sign artifacts with Sigstore
+        uses: sigstore/cosign-installer@v3
+      - run: |
+          set -euo pipefail
+          archive=$(ls dnscacher-*-x86_64-unknown-linux-musl.tar.gz)
+          cosign sign-blob --yes --bundle "${archive}.sigstore.json" "$archive"
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dnscacher-*-x86_64-unknown-linux-musl.tar.gz \
+            SHA256SUMS \
+            dnscacher-*.tar.gz.sigstore.json \
+            SHA256SUMS.sigstore.json \
+            --generate-notes --verify-tag
