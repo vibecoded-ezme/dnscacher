@@ -1855,8 +1855,18 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
         return error_response(request, ResponseCode::ServFail);
     };
 
-    match state.resolver.resolve(request, client_dnssec_ok).await {
-        Ok(answer) => {
+    let resolve_timeout = state
+        .resolver
+        .timeout()
+        .saturating_mul(8)
+        .min(std::time::Duration::from_secs(30));
+    match tokio::time::timeout(
+        resolve_timeout,
+        state.resolver.resolve(request, client_dnssec_ok),
+    )
+    .await
+    {
+        Ok(Ok(answer)) => {
             let ResolvedAnswer {
                 mut response,
                 upstream,
@@ -1945,7 +1955,7 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
             finalize_response(request, &mut response, state.dnssec);
             response
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             warn!(
                 peer = %log_client,
                 name = %log_name,
@@ -1955,9 +1965,17 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
             );
             error_response(request, ResponseCode::ServFail)
         }
+        Err(_) => {
+            warn!(
+                peer = %log_client,
+                name = %log_name,
+                ?query_type,
+                "upstream resolution timed out"
+            );
+            error_response(request, ResponseCode::ServFail)
+        }
     }
 }
-
 enum DirectRewrite {
     Rcode(ResponseCode),
     Records(Vec<RData>),

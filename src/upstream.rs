@@ -47,12 +47,13 @@ const UPSTREAM_EDNS_PAYLOAD: u16 = 1232;
 const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 const MAX_H3_HEADER_BYTES: u64 = 16 * 1024;
 
+type Validators = Arc<Mutex<Vec<(Upstream, Arc<DnssecDnsHandle<ForwardHandle>>)>>>;
+
 pub struct Resolver {
     exchanger: Exchanger,
     dnssec: DnssecMode,
     cache_fallback_answers: bool,
-    forward: ForwardHandle,
-    validator: DnssecDnsHandle<ForwardHandle>,
+    validators: Validators,
 }
 
 /// Everything needed to exchange a prepared query with the configured
@@ -70,6 +71,7 @@ struct Exchanger {
     exchange_permits: Option<Arc<Semaphore>>,
     health: Arc<Mutex<HashMap<String, TableHealth>>>,
     round_robin: Arc<AtomicUsize>,
+    address_health: Arc<Mutex<AddressHealth>>,
 }
 
 #[derive(Default)]
@@ -83,30 +85,13 @@ struct TableHealth {
 const HEALTH_FAILURE_THRESHOLD: u32 = 3;
 
 /// [`DnsHandle`] adapter used by hickory's DNSSEC validator.  Every DNSKEY,
-/// DS and NSEC lookup it performs is forwarded through the normal upstream
-/// selection with the DO bit set.
+/// DS and NSEC lookup it performs is forwarded to one pinned upstream with the
+/// DO bit set.  Pinning is what lets a validation failure fall back to another
+/// transport without mixing chain data from different servers.
 #[derive(Clone)]
 struct ForwardHandle {
     exchanger: Exchanger,
-    /// Last upstream table that answered a question.  Used to preserve the
-    /// fallback-cache policy across DNSSEC validation, which otherwise hides
-    /// which upstream produced the answer.
-    answered: Arc<Mutex<AnsweredMap>>,
-}
-
-const FORWARD_HANDLE_TRACK_LIMIT: usize = 4_096;
-
-type QuestionKey = (String, u16, u16);
-type AnsweredMap = HashMap<QuestionKey, Upstream>;
-
-fn question_key(message: &Message) -> Option<QuestionKey> {
-    message.queries.first().map(|query| {
-        (
-            query.name.to_ascii().to_ascii_lowercase(),
-            u16::from(query.query_type),
-            message.metadata.id,
-        )
-    })
+    upstream: Upstream,
 }
 
 impl DnsHandle for ForwardHandle {
@@ -115,7 +100,6 @@ impl DnsHandle for ForwardHandle {
 
     fn send(&self, request: DnsRequest) -> Self::Response {
         let (mut message, _options) = request.into_parts();
-        let key = question_key(&message);
         message.metadata.authentic_data = false;
         // Ask for unvalidated data with signatures included.  If the upstream
         // resolver has already validated the answer this is harmless, and it
@@ -128,29 +112,62 @@ impl DnsHandle for ForwardHandle {
             .set_dnssec_ok(true);
 
         let exchanger = self.exchanger.clone();
-        let answered = self.answered.clone();
+        let upstream = self.upstream.clone();
         Box::pin(stream::once(async move {
             let answer = exchanger
-                .resolve_message(message)
+                .exchange_one(&upstream, &message)
                 .await
                 .map_err(|error| NetError::Msg(format!("{error:#}")))?;
-            if let (Some(key), Some(upstream)) = (key, answer.upstream.as_ref()) {
-                let mut answered = answered.lock().unwrap_or_else(|p| p.into_inner());
-                if answered.len() >= FORWARD_HANDLE_TRACK_LIMIT {
-                    // Drop one arbitrary entry instead of clearing everything:
-                    // evicting a legitimate entry only makes its answer
-                    // uncacheable, while a wholesale clear would disable the
-                    // fallback-cache protection for all concurrent queries.
-                    if let Some(evicted) = answered.keys().next().cloned() {
-                        answered.remove(&evicted);
-                    }
-                }
-                answered.insert(key, upstream.clone());
-            }
-            let wire = answer.response.to_vec().map_err(NetError::Proto)?;
+            let wire = answer.to_vec().map_err(NetError::Proto)?;
             DnsResponse::from_buffer(wire).map_err(NetError::Proto)
         }))
     }
+}
+
+/// Run hickory's DNSSEC validation with every lookup pinned to `upstream`.
+/// The returned message has AD set only when all answer and authority RRsets
+/// are provably secure.
+async fn validate_once(
+    validator: &Arc<DnssecDnsHandle<ForwardHandle>>,
+    query: Message,
+) -> Result<Message> {
+    let mut options = DnsRequestOptions::default();
+    options.use_edns = true;
+    options.edns_set_dnssec_ok = true;
+    options.recursion_desired = true;
+
+    let request = DnsRequest::new(query, options);
+    let mut responses = validator.send(request);
+    let response = responses
+        .next()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("DNSSEC validator returned no response"))?
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    let mut message = response.into_message();
+    let records = || {
+        message
+            .answers
+            .iter()
+            .chain(message.authorities.iter())
+            .filter(|record| !matches!(record.record_type(), RecordType::OPT | RecordType::RRSIG))
+    };
+    // hickory marks each RRset with its proof.  It can still return a response
+    // whose records are Bogus, so reject those explicitly.
+    let bogus: Vec<String> = message
+        .answers
+        .iter()
+        .chain(message.authorities.iter())
+        .filter(|record| record.record_type() != RecordType::OPT && record.proof.is_bogus())
+        .map(|record| format!("{} {:?}", record.name, record.record_type()))
+        .collect();
+    if !bogus.is_empty() {
+        bail!("bogus records: {}", bogus.join(", "));
+    }
+    // Insecure (unsigned) zones are accepted but not advertised as authentic.
+    let secure = records().all(|record| record.proof.is_secure());
+    message.metadata.authentic_data = secure;
+    Ok(message)
 }
 
 /// Reqwest clients used for DoH.  Tables that list plain addresses next to a
@@ -199,12 +216,89 @@ fn doh_key(host: &str, hints: &[IpAddr]) -> String {
     key
 }
 
+/// How long an address that failed a connection attempt is skipped.  A single
+/// unreachable address (commonly a black-holed IPv6 route) otherwise costs a
+/// timeout on every DNSKEY/DS/NSEC lookup in a validation chain.
+const ADDRESS_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Remembers which address last worked and which addresses recently failed.
+/// The working address is tried first; failed addresses are skipped briefly.
+/// When every address is in cooldown the configured order is used again, so a
+/// recovered address is never permanently excluded.
+#[derive(Default)]
+struct AddressHealth {
+    preferred: HashMap<(String, u16), SocketAddr>,
+    failed: HashMap<DoqKey, Instant>,
+}
+
+impl AddressHealth {
+    fn order(&mut self, host: &str, port: u16, addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        self.order_at(host, port, addresses, Instant::now())
+    }
+
+    fn order_at(
+        &mut self,
+        host: &str,
+        port: u16,
+        addresses: Vec<SocketAddr>,
+        now: Instant,
+    ) -> Vec<SocketAddr> {
+        if addresses.len() < 2 {
+            return addresses;
+        }
+        self.failed.retain(|_, failed_at| {
+            now.saturating_duration_since(*failed_at) < ADDRESS_FAILURE_COOLDOWN
+        });
+
+        let host = host.to_ascii_lowercase();
+        let preferred = self.preferred.get(&(host.clone(), port)).copied();
+        let mut ordered = Vec::with_capacity(addresses.len());
+        if let Some(address) = preferred {
+            if addresses.contains(&address) && !self.failed.contains_key(&(host.clone(), address)) {
+                ordered.push(address);
+            }
+        }
+        for address in &addresses {
+            if Some(*address) == preferred || self.failed.contains_key(&(host.clone(), *address)) {
+                continue;
+            }
+            ordered.push(*address);
+        }
+        if ordered.is_empty() {
+            // Every address failed recently.  Probe them again in the
+            // configured order instead of refusing to connect.
+            return addresses;
+        }
+        ordered
+    }
+
+    fn succeeded(&mut self, host: &str, address: SocketAddr) {
+        let host = host.to_ascii_lowercase();
+        self.failed.remove(&(host.clone(), address));
+        self.preferred.insert((host, address.port()), address);
+    }
+
+    fn failed(&mut self, host: &str, address: SocketAddr) {
+        let now = Instant::now();
+        self.failed.retain(|_, failed_at| {
+            now.saturating_duration_since(*failed_at) < ADDRESS_FAILURE_COOLDOWN
+        });
+        let host = host.to_ascii_lowercase();
+        self.failed.insert((host.clone(), address), now);
+        let key = (host, address.port());
+        if self.preferred.get(&key) == Some(&address) {
+            self.preferred.remove(&key);
+        }
+    }
+}
+
 /// Shared QUIC endpoints and pooled DoQ connections (RFC 9250).  Connections
 /// are created lazily and reused for later queries to the same server.
 #[derive(Clone)]
 struct DoqClients {
     config: Arc<quinn::ClientConfig>,
     state: Arc<Mutex<DoqState>>,
+    health: Arc<Mutex<AddressHealth>>,
 }
 
 #[derive(Default)]
@@ -237,6 +331,7 @@ impl Drop for H3Connection {
 struct H3Clients {
     config: Arc<quinn::ClientConfig>,
     state: Arc<Mutex<H3State>>,
+    health: Arc<Mutex<AddressHealth>>,
 }
 
 #[derive(Default)]
@@ -251,7 +346,14 @@ impl H3Clients {
         Self {
             config: Arc::new(config),
             state: Arc::new(Mutex::new(H3State::default())),
+            health: Arc::new(Mutex::new(AddressHealth::default())),
         }
+    }
+
+    fn health(&self) -> std::sync::MutexGuard<'_, AddressHealth> {
+        self.health
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, H3State> {
@@ -345,7 +447,14 @@ impl DoqClients {
         Self {
             config: Arc::new(config),
             state: Arc::new(Mutex::new(DoqState::default())),
+            health: Arc::new(Mutex::new(AddressHealth::default())),
         }
+    }
+
+    fn health(&self) -> std::sync::MutexGuard<'_, AddressHealth> {
+        self.health
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, DoqState> {
@@ -567,20 +676,38 @@ impl Resolver {
                 .then(|| Arc::new(Semaphore::new(config.dns.max_upstream_global))),
             health: Arc::new(Mutex::new(HashMap::new())),
             round_robin: Arc::new(AtomicUsize::new(0)),
+            address_health: Arc::new(Mutex::new(AddressHealth::default())),
         };
-        let forward = ForwardHandle {
-            exchanger: exchanger.clone(),
-            answered: Arc::new(Mutex::new(HashMap::new())),
-        };
-        let validator = DnssecDnsHandle::new(forward.clone());
 
         Ok(Self {
             exchanger,
             dnssec: config.dns.dnssec,
             cache_fallback_answers: config.dns.cache_fallback_answers,
-            forward,
-            validator,
+            validators: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// Reuse one DNSSEC validator per upstream so hickory's validation cache
+    /// (DNSKEY/DS/NSEC proofs) survives across queries.
+    fn validator_for(&self, upstream: &Upstream) -> Arc<DnssecDnsHandle<ForwardHandle>> {
+        let mut validators = self.validators.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, validator)) = validators
+            .iter()
+            .find(|(candidate, _)| candidate == upstream)
+        {
+            return validator.clone();
+        }
+        let forward = ForwardHandle {
+            exchanger: self.exchanger.clone(),
+            upstream: upstream.clone(),
+        };
+        let validator = Arc::new(DnssecDnsHandle::new(forward));
+        validators.push((upstream.clone(), validator.clone()));
+        validator
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.exchanger.timeout
     }
 
     /// Forward a client query upstream according to the configured priority
@@ -613,7 +740,7 @@ impl Resolver {
             return true;
         }
         match upstream {
-            Some(upstream) => self.exchanger.is_primary(upstream, name),
+            Some(upstream) => self.exchanger.is_primary(upstream, name) || authenticated,
             // Unknown origin: a secure DNSSEC answer is still safe to cache;
             // otherwise order mode must assume it came from a fallback.
             None => authenticated || self.exchanger.priority != Priority::Order,
@@ -621,80 +748,161 @@ impl Resolver {
     }
 
     /// Validate a prepared query with hickory's DNSSEC chain-of-trust code.
-    /// The recursive DNSKEY/DS/NSEC lookups are forwarded through the same
-    /// upstream selection as ordinary queries.
+    /// Every validation lookup is pinned to one upstream.  If that upstream
+    /// cannot produce a valid chain (for example because its encrypted
+    /// endpoint returns empty NS responses), the next configured transport is
+    /// tried instead of failing the whole query.
     async fn resolve_validated(&self, mut query: Message) -> Result<ResolvedAnswer> {
-        let original_key = question_key(&query);
+        let name = query
+            .queries
+            .first()
+            .map(|query| query.name.to_lowercase().to_ascii())
+            .unwrap_or_default();
+        let candidates = self.exchanger.candidate_upstreams(&name);
+        if candidates.is_empty() {
+            bail!("no upstream is configured for {name}");
+        }
+
         // Suppress filtering by a validating forwarder: local validation needs
         // the original RRSIG and NSEC records even when the answer is bogus.
         query.metadata.checking_disabled = true;
         query.edns.get_or_insert_with(Edns::new).set_dnssec_ok(true);
 
-        let mut options = DnsRequestOptions::default();
-        options.use_edns = true;
-        options.edns_set_dnssec_ok = true;
-        options.recursion_desired = true;
+        if self.exchanger.priority == Priority::All {
+            return self.resolve_validated_all(query, candidates).await;
+        }
 
-        let request = DnsRequest::new(query, options);
-        let mut responses = self.validator.send(request);
-        let response = responses
-            .next()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("DNSSEC validator returned no response"))?
-            .map_err(|error| anyhow::anyhow!("DNSSEC validation failed: {error}"))?;
+        let mut failures = Vec::new();
+        for upstream in candidates {
+            let validator = self.validator_for(&upstream);
+            match validate_once(&validator, query.clone()).await {
+                Ok(message) => {
+                    let authenticated = message.metadata.authentic_data;
+                    return Ok(ResolvedAnswer {
+                        response: message,
+                        upstream: Some(upstream),
+                        authenticated,
+                    });
+                }
+                Err(error) => {
+                    debug!(
+                        upstream = %upstream.table,
+                        transport = ?upstream.transport,
+                        %error,
+                        "DNSSEC validation failed, trying next upstream"
+                    );
+                    failures.push(format!(
+                        "{} {:?}: {error:#}",
+                        upstream.table, upstream.transport
+                    ));
+                }
+            }
+        }
 
-        let mut message = response.into_message();
-        let records = || {
-            message
-                .answers
-                .iter()
-                .chain(message.authorities.iter())
-                .filter(|record| {
-                    !matches!(record.record_type(), RecordType::OPT | RecordType::RRSIG)
-                })
-        };
-        // hickory marks each RRset with its proof.  It can still return a
-        // response whose records are Bogus, so reject those explicitly.
-        let bogus: Vec<String> = message
-            .answers
-            .iter()
-            .chain(message.authorities.iter())
-            .filter(|record| record.record_type() != RecordType::OPT && record.proof.is_bogus())
-            .map(|record| format!("{} {:?}", record.name, record.record_type()))
-            .collect();
-        if !bogus.is_empty() {
-            bail!(
-                "DNSSEC validation failed: bogus records: {}",
-                bogus.join(", ")
+        bail!(
+            "DNSSEC validation failed on all upstreams: {}",
+            failures.join("; ")
+        )
+    }
+
+    /// `priority = "all"` keeps its fan-out during validation: run pinned
+    /// validation attempts concurrently and return the first valid answer.
+    async fn resolve_validated_all(
+        &self,
+        query: Message,
+        candidates: Vec<Upstream>,
+    ) -> Result<ResolvedAnswer> {
+        let mut remaining = candidates.into_iter();
+        let mut tasks: JoinSet<(Upstream, Result<Message>)> = JoinSet::new();
+        let mut failures = Vec::new();
+
+        for _ in 0..MAX_PARALLEL_UPSTREAMS {
+            let Some(upstream) = remaining.next() else {
+                break;
+            };
+            spawn_validation(
+                &mut tasks,
+                self.exchanger.clone(),
+                self.validators.clone(),
+                &query,
+                upstream,
             );
         }
-        // Report AD only when every answer and authority RRset is provably
-        // secure.  Insecure (unsigned) zones are accepted but not advertised
-        // as authentic.
-        let secure = records().all(|record| record.proof.is_secure());
-        message.metadata.authentic_data = secure;
 
-        // Recover which upstream produced the *client's* answer.  Validation
-        // lookups may have run afterwards, but they are keyed by their own
-        // name/type and do not overwrite this entry.
-        let upstream = original_key.and_then(|key| {
-            self.forward
-                .answered
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&key)
-        });
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((upstream, Ok(message))) => {
+                    tasks.abort_all();
+                    let authenticated = message.metadata.authentic_data;
+                    return Ok(ResolvedAnswer {
+                        response: message,
+                        upstream: Some(upstream),
+                        authenticated,
+                    });
+                }
+                Ok((upstream, Err(error))) => {
+                    debug!(
+                        upstream = %upstream.table,
+                        transport = ?upstream.transport,
+                        %error,
+                        "DNSSEC validation failed for upstream"
+                    );
+                    failures.push(format!(
+                        "{} {:?}: {error:#}",
+                        upstream.table, upstream.transport
+                    ));
+                }
+                Err(error) => failures.push(format!("validation task failed: {error}")),
+            }
 
-        Ok(ResolvedAnswer {
-            response: message,
-            upstream,
-            authenticated: secure,
-        })
+            if let Some(upstream) = remaining.next() {
+                spawn_validation(
+                    &mut tasks,
+                    self.exchanger.clone(),
+                    self.validators.clone(),
+                    &query,
+                    upstream,
+                );
+            }
+        }
+
+        bail!(
+            "DNSSEC validation failed on all upstreams: {}",
+            failures.join("; ")
+        )
     }
 }
 
 /// Maximum number of endpoints queried concurrently by `priority = "all"`.
 const MAX_PARALLEL_UPSTREAMS: usize = 8;
+
+fn spawn_validation(
+    tasks: &mut JoinSet<(Upstream, Result<Message>)>,
+    exchanger: Exchanger,
+    validators: Validators,
+    query: &Message,
+    upstream: Upstream,
+) {
+    let query = query.clone();
+    tasks.spawn(async move {
+        let validator = {
+            let mut guard = validators.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((_, v)) = guard.iter().find(|(c, _)| c == &upstream) {
+                v.clone()
+            } else {
+                let forward = ForwardHandle {
+                    exchanger: exchanger.clone(),
+                    upstream: upstream.clone(),
+                };
+                let v = Arc::new(DnssecDnsHandle::new(forward));
+                guard.push((upstream.clone(), v.clone()));
+                v
+            }
+        };
+        let result = validate_once(&validator, query).await;
+        (upstream, result)
+    });
+}
 
 fn spawn_exchange(
     tasks: &mut JoinSet<(Upstream, Result<Message>)>,
@@ -731,6 +939,7 @@ impl Exchanger {
             &self.doq,
             &self.h3,
             &self.tls,
+            &self.address_health,
         )
         .await;
         self.record_health(&upstream.table, result.is_ok());
@@ -783,6 +992,22 @@ impl Exchanger {
         } else {
             specific
         }
+    }
+
+    /// Owned candidate list in the order this resolver would try them.  Used
+    /// by DNSSEC validation so a failure can move on to the next transport.
+    fn candidate_upstreams(&self, name: &str) -> Vec<Upstream> {
+        let mut candidates: Vec<Upstream> = self.candidates(name).into_iter().cloned().collect();
+        match self.priority {
+            Priority::RoundRobin if !candidates.is_empty() => {
+                let start = self.round_robin.fetch_add(1, Ordering::Relaxed);
+                let length = candidates.len();
+                candidates.rotate_left(start % length);
+            }
+            Priority::Random => candidates.shuffle(&mut rand::thread_rng()),
+            _ => {}
+        }
+        candidates
     }
 
     fn is_primary(&self, upstream: &Upstream, name: &str) -> bool {
@@ -945,6 +1170,7 @@ impl Exchanger {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exchange(
     upstream: &Upstream,
     query: &Message,
@@ -953,6 +1179,7 @@ async fn exchange(
     doq: &DoqClients,
     h3: &H3Clients,
     tls: &TlsConnector,
+    address_health: &Arc<Mutex<AddressHealth>>,
 ) -> Result<Message> {
     // RFC 9250 requires the DNS message ID to be zero on DoQ streams.
     let mut query = query.clone();
@@ -969,7 +1196,7 @@ async fn exchange(
         match &upstream.transport {
             Transport::Udp { address } => exchange_udp(*address, &wire).await,
             Transport::Dot { host, port, hints } => {
-                exchange_dot(tls, host, *port, hints, &wire, timeout).await
+                exchange_dot(tls, address_health, host, *port, hints, &wire, timeout).await
             }
             Transport::Doq { host, port, hints } => {
                 exchange_doq(doq, host, *port, hints, &wire, timeout).await
@@ -1037,6 +1264,7 @@ async fn exchange_tcp(address: SocketAddr, wire: &[u8]) -> Result<Vec<u8>> {
 
 async fn exchange_dot(
     connector: &TlsConnector,
+    address_health: &Arc<Mutex<AddressHealth>>,
     host: &str,
     port: u16,
     hints: &[IpAddr],
@@ -1060,6 +1288,10 @@ async fn exchange_dot(
         }
     }
 
+    let attempts = address_health
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .order(host, port, attempts);
     let mut last_error = None;
     for (index, address) in attempts.iter().enumerate() {
         match attempt_dot(
@@ -1072,8 +1304,20 @@ async fn exchange_dot(
         )
         .await
         {
-            Ok(raw) => return Ok(raw),
+            Ok(raw) => {
+                address_health
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .succeeded(host, *address);
+                return Ok(raw);
+            }
             Err(error) => {
+                if is_transport_failure(&error) {
+                    address_health
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .failed(host, *address);
+                }
                 debug!(host = %host, %address, %error, "DoT address failed");
                 last_error = Some(error);
             }
@@ -1100,6 +1344,10 @@ async fn exchange_dot(
         .with_context(|| format!("failed to resolve DoT host {host}"))?
         .filter(|address| !attempts.contains(address))
         .collect();
+    let resolved = address_health
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .order(host, port, resolved);
     for (index, address) in resolved.iter().enumerate() {
         match attempt_dot(
             connector,
@@ -1111,8 +1359,20 @@ async fn exchange_dot(
         )
         .await
         {
-            Ok(raw) => return Ok(raw),
+            Ok(raw) => {
+                address_health
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .succeeded(host, *address);
+                return Ok(raw);
+            }
             Err(error) => {
+                if is_transport_failure(&error) {
+                    address_health
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .failed(host, *address);
+                }
                 debug!(host = %host, %address, %error, "DoT address failed");
                 last_error = Some(error);
             }
@@ -1123,6 +1383,39 @@ async fn exchange_dot(
         return Err(error);
     }
     bail!("DoT host {host} has no address")
+}
+
+/// Distinguish transport failures from application-level DNS responses.  Only
+/// the former indicate that the address itself is unusable.
+fn is_transport_failure(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
+            match io_error.kind() {
+                std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::AddrInUse
+                | std::io::ErrorKind::AddrNotAvailable => return true,
+                _ => {}
+            }
+        }
+        let message = cause.to_string().to_lowercase();
+        if message.contains("timed out")
+            || message.contains("handshake")
+            || message.contains("connect")
+            || message.contains("resolve")
+            || message.contains("bind")
+            || message.contains("network")
+            || message.contains("no address")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Runs one address attempt with a share of the remaining exchange budget.
@@ -1198,6 +1491,7 @@ async fn exchange_doq(
         }
     }
 
+    let attempts = clients.health().order(host, port, attempts);
     let mut last_error = None;
     for (index, address) in attempts.iter().enumerate() {
         match attempt_doq(
@@ -1210,8 +1504,14 @@ async fn exchange_doq(
         )
         .await
         {
-            Ok(raw) => return Ok(raw),
+            Ok(raw) => {
+                clients.health().succeeded(host, *address);
+                return Ok(raw);
+            }
             Err(error) => {
+                if is_transport_failure(&error) {
+                    clients.health().failed(host, *address);
+                }
                 debug!(host = %host, %address, %error, "DoQ address failed");
                 last_error = Some(error);
             }
@@ -1238,6 +1538,7 @@ async fn exchange_doq(
         .with_context(|| format!("failed to resolve DoQ host {host}"))?
         .filter(|address| !attempts.contains(address))
         .collect();
+    let resolved = clients.health().order(host, port, resolved);
     for (index, address) in resolved.iter().enumerate() {
         match attempt_doq(
             clients,
@@ -1249,8 +1550,14 @@ async fn exchange_doq(
         )
         .await
         {
-            Ok(raw) => return Ok(raw),
+            Ok(raw) => {
+                clients.health().succeeded(host, *address);
+                return Ok(raw);
+            }
             Err(error) => {
+                if is_transport_failure(&error) {
+                    clients.health().failed(host, *address);
+                }
                 debug!(host = %host, %address, %error, "DoQ address failed");
                 last_error = Some(error);
             }
@@ -1359,6 +1666,7 @@ async fn exchange_doh3(
         }
     }
 
+    let attempts = clients.health().order(host, port, attempts);
     let mut last_error = None;
     for (index, address) in attempts.iter().enumerate() {
         match attempt_doh3(
@@ -1372,8 +1680,14 @@ async fn exchange_doh3(
         )
         .await
         {
-            Ok(raw) => return Ok(raw),
+            Ok(raw) => {
+                clients.health().succeeded(host, *address);
+                return Ok(raw);
+            }
             Err(error) => {
+                if is_transport_failure(&error) {
+                    clients.health().failed(host, *address);
+                }
                 debug!(host = %host, %address, %error, "DoH3 address failed");
                 last_error = Some(error);
             }
@@ -1395,6 +1709,7 @@ async fn exchange_doh3(
         .with_context(|| format!("failed to resolve DoH3 host {host}"))?
         .filter(|address| !attempts.contains(address))
         .collect();
+    let resolved = clients.health().order(host, port, resolved);
     for (index, address) in resolved.iter().enumerate() {
         match attempt_doh3(
             clients,
@@ -1407,8 +1722,14 @@ async fn exchange_doh3(
         )
         .await
         {
-            Ok(raw) => return Ok(raw),
+            Ok(raw) => {
+                clients.health().succeeded(host, *address);
+                return Ok(raw);
+            }
             Err(error) => {
+                if is_transport_failure(&error) {
+                    clients.health().failed(host, *address);
+                }
                 debug!(host = %host, %address, %error, "DoH3 address failed");
                 last_error = Some(error);
             }
@@ -1798,6 +2119,94 @@ mod tests {
         // DNSSEC-secure answer is safe to cache.
         assert!(!resolver.should_cache_answer(None, "example.net.", false));
         assert!(resolver.should_cache_answer(None, "example.net.", true));
+    }
+
+    #[test]
+    fn address_health_prefers_successful_and_skips_failed() {
+        let v6: SocketAddr = "[2a07:a8c0::4e:8b34]:853".parse().unwrap();
+        let v4a: SocketAddr = "45.90.28.97:853".parse().unwrap();
+        let v4b: SocketAddr = "45.90.30.97:853".parse().unwrap();
+        let addresses = vec![v6, v4a, v4b];
+        let now = Instant::now();
+        let mut health = AddressHealth::default();
+
+        assert_eq!(
+            health.order_at("dns.example", 853, addresses.clone(), now),
+            addresses
+        );
+
+        health.failed("dns.example", v6);
+        assert_eq!(
+            health.order_at(
+                "dns.example",
+                853,
+                addresses.clone(),
+                now + Duration::from_secs(1)
+            ),
+            vec![v4a, v4b]
+        );
+
+        health.succeeded("dns.example", v4b);
+        assert_eq!(
+            health.order_at(
+                "dns.example",
+                853,
+                addresses.clone(),
+                now + Duration::from_secs(2)
+            ),
+            vec![v4b, v4a]
+        );
+
+        health.failed("dns.example", v4a);
+        health.failed("dns.example", v4b);
+        // Every address is cooling down: probe in the configured order.
+        assert_eq!(
+            health.order_at(
+                "dns.example",
+                853,
+                addresses.clone(),
+                now + Duration::from_secs(3)
+            ),
+            addresses
+        );
+        assert_eq!(
+            health.order_at(
+                "dns.example",
+                853,
+                addresses.clone(),
+                now + ADDRESS_FAILURE_COOLDOWN + Duration::from_secs(1)
+            ),
+            addresses
+        );
+    }
+
+    #[test]
+    fn validation_candidates_follow_configured_transport_order() {
+        let config = Config::parse(
+            r#"
+            [server]
+            address = ["127.0.0.1"]
+            [dns]
+            priority = "order"
+            [dns.1]
+            ipv4 = ["192.0.2.1", "192.0.2.2"]
+            [dns.2]
+            ipv4 = ["198.51.100.1"]
+            "#,
+        )
+        .expect("test config");
+        let resolver = Resolver::new(&config).expect("resolver");
+        let candidates = resolver.exchanger.candidate_upstreams("example.com.");
+
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates[0].table, "1");
+        assert_eq!(
+            candidates[0].transport,
+            Transport::Udp {
+                address: "192.0.2.1:53".parse().unwrap()
+            }
+        );
+        assert_eq!(candidates[2].table, "2");
     }
 
     #[tokio::test]

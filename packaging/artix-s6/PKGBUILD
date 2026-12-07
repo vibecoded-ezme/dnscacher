@@ -7,7 +7,7 @@
 # s6-frontend configuration.  They are not enabled automatically.
 
 pkgname=dnscacher-s6
-pkgver=0.6.66
+pkgver=0.7.0
 pkgrel=1
 pkgdesc='s6-rc service scripts for dnscacher'
 arch=('any')

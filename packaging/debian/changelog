@@ -1,4 +1,4 @@
-dnscacher (0.6.66) unstable; urgency=medium
+dnscacher (0.7.0) unstable; urgency=medium
 
   * Enable conservative per-client rate limiting by default.
   * Improve RRL bucket exhaustion with idle cleanup and bounded eviction.

@@ -123,6 +123,12 @@ When the first endpoint of the first candidate table fails, the next endpoint
 in the same table is tried before moving to the next table.  A table can
 therefore mix encrypted and plain transports for automatic failover.
 
+DoQ and DoH3 remember the address that last worked and try it first.  An address
+whose connection attempt failed (commonly an unreachable IPv6 route) is skipped
+for 30 seconds, so one dead address does not add a timeout to every DNSKEY, DS
+and NSEC lookup in a DNSSEC validation chain.  If all addresses are cooling
+down, they are probed again in the configured order.
+
 ## Hostname resolution and bootstrap
 
 DoT, DoQ, DoH and DoH3 hostnames are first resolved against the plain
@@ -163,7 +169,10 @@ before the encrypted transport is available.
 Try candidates in order: table number first, then the table's transport order.
 The first non-retryable response wins.  If every endpoint fails, the last
 retryable response (SERVFAIL, REFUSED, FORMERR or NOTIMP) is returned if one
-was received; otherwise the query fails with SERVFAIL.
+was received; otherwise the query fails with SERVFAIL.  When local DNSSEC
+validation is enabled, a candidate whose answer fails validation is skipped and
+the next candidate is tried; SERVFAIL is returned only when every candidate is
+bogus or unreachable.
 
 ```text
 [dns.1] doq -> doh3 -> dot -> doh -> ipv6 -> ipv4
@@ -183,9 +192,11 @@ Shuffle the candidate list for every query, then try sequentially.
 
 Query every matching endpoint, up to eight concurrently, and use the first good
 answer.  SERVFAIL, REFUSED, FORMERR and NOTIMP do not count as success; the
-remaining tasks are cancelled when a good answer arrives.  This gives low
-latency but still sends every cache miss to every matching resolver.  The mode
-accepts at most 32 configured endpoints and requires non-zero
+remaining tasks are cancelled when a good answer arrives.  With local DNSSEC
+validation, every endpoint gets its own validation attempt and the first
+candidate that produces a valid chain wins.  This gives low latency but still
+sends every cache miss to every matching resolver.  The mode accepts at most 32
+configured endpoints and requires non-zero
 `max_upstream_global`/`max_upstream_per_client`.
 
 > **Warning:** `priority = "all"` multiplies outbound traffic and TLS/QUIC work
@@ -319,4 +330,5 @@ With `cache_fallback_answers = false`, a fallback answer shows `ttl=0` and
 | Encrypted upstream works only while the system resolver works | No `ipv4`/`ipv6` hints | Add hints to the same table |
 | DoH/DoH3 config rejected | URL is not `https` | Use an `https://` URL |
 | DoQ fails but DoT works | UDP 853 is blocked or the hostname has no usable hint | Allow UDP 853 or configure a reachable hint; DoT remains the fallback |
+| A signed name fails only through an encrypted provider | The provider's encrypted endpoint returns empty NS/DNSKEY answers, so the chain cannot be validated | Add a plain `ipv4`/`ipv6` endpoint in the same table; dnscacher retries it after the validation failure |
 | A name resolves to a private address and is blocked | Rebinding protection | Add the zone to `rebinding_exceptions` only if it is intentional |

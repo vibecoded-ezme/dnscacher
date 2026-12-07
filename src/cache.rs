@@ -537,7 +537,32 @@ fn open_parent(path: &Path) -> Result<(File, OsString)> {
     std::fs::create_dir_all(parent)
         .with_context(|| format!("failed to create {}", parent.display()))?;
 
-    let parent_c = CString::new(parent.as_os_str().as_bytes())
+    // systemd's DynamicUser StateDirectory exposes the state directory as a
+    // symlink.  If that link is dangling (for example while the service is
+    // stopped), create its target instead of failing with "File exists".
+    if parent.is_symlink() && !parent.is_dir() {
+        if let Ok(target) = std::fs::read_link(parent) {
+            let target = if target.is_absolute() {
+                target
+            } else {
+                parent
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join(target)
+            };
+            std::fs::create_dir_all(&target)
+                .with_context(|| format!("failed to create {}", target.display()))?;
+        }
+    }
+
+    // Resolve the configured directory before pinning it.  Parent directories
+    // may legitimately be symlinks: systemd's DynamicUser StateDirectory exposes
+    // /var/lib/dnscacher as a link to /var/lib/private/dnscacher.  Resolution
+    // happens once, and the resulting path is still opened without following
+    // any further symlinks, so the final snapshot file cannot be redirected.
+    let resolved = std::fs::canonicalize(parent)
+        .with_context(|| format!("failed to resolve {}", parent.display()))?;
+    let parent_c = CString::new(resolved.as_os_str().as_bytes())
         .with_context(|| format!("snapshot path {:?} contains a NUL byte", parent))?;
     let fd = open_directory(&parent_c)
         .with_context(|| format!("failed to open {}", parent.display()))?;
@@ -1108,11 +1133,25 @@ mod tests {
             std::fs::create_dir(&directory).unwrap();
             assert!(read_snapshot(&directory).is_err());
 
-            // A symlinked parent directory must not be followed.
+            // Symlinked parent directories must work: systemd's DynamicUser
+            // StateDirectory provides /var/lib/dnscacher as a symlink.
             let linked_dir = dir.join("linked-dir");
             std::os::unix::fs::symlink(&dir, &linked_dir).unwrap();
-            assert!(read_snapshot(&linked_dir.join("cache.bin")).is_err());
-            assert!(cache.save_to(&linked_dir.join("cache.bin")).await.is_err());
+            assert_eq!(
+                read_snapshot(&linked_dir.join("cache.bin")).unwrap().len(),
+                1
+            );
+            cache.save_to(&linked_dir.join("cache.bin")).await.unwrap();
+
+            // Relative symlinks are used by systemd as well.
+            let relative_dir = dir.join("relative-dir");
+            std::os::unix::fs::symlink("linked-dir", &relative_dir).unwrap();
+            assert_eq!(
+                read_snapshot(&relative_dir.join("cache.bin"))
+                    .unwrap()
+                    .len(),
+                1
+            );
         }
 
         #[cfg(unix)]

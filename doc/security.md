@@ -166,6 +166,14 @@ Local validation needs DNSKEY, DS and NSEC records from upstreams.  The
 configured resolvers do not have to validate themselves, but they must return
 signed data rather than stripping it.
 
+The validator also needs the zone's `NS` RRset to locate the closest zone cut.
+Some validating providers' encrypted endpoints answer those `NS` queries with an
+empty `NOERROR` response.  A local validation failure is retried with the next
+configured transport, so a working plain endpoint in the same table can still be
+used.  If every candidate fails validation, `enforce` and `strict` return
+SERVFAIL; in that case either trust the provider with `dnssec = "allow"` or give
+the table a plain UDP/TCP endpoint that answers the chain lookups.
+
 ## Upstream health monitoring
 
 Each upstream table tracks successes, failures and consecutive failures.  After
@@ -261,8 +269,11 @@ a central collector.
 
 Persistent and temporary snapshots are postcard-encoded files.
 
-- Reads refuse symlinks and are performed relative to a pinned directory
-  descriptor with `O_NOFOLLOW` and `openat`-style operations.
+- Reads refuse symlinks for the snapshot file itself and are performed relative
+  to a pinned directory descriptor with `O_NOFOLLOW` and `openat`-style
+  operations.  Parent directories may be symlinks (systemd's `StateDirectory`
+  exposes `/var/lib/dnscacher` that way); they are resolved once and the
+  resolved path is pinned.
 - Writes use a `0600` temporary file and `renameat`.
 - Snapshot size, entry count and per-entry message size are bounded before
   decoding.
