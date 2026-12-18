@@ -991,9 +991,16 @@ async fn handle_doq_stream(
         return;
     }
 
-    if let Err(error) = write_tcp_message(&mut send, &response).await {
-        debug!(peer = %state.query_log.client(peer), %error, "failed to write DoQ response");
-        return;
+    match timeout(DOQ_STREAM_TIMEOUT, write_tcp_message(&mut send, &response)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            debug!(peer = %state.query_log.client(peer), %error, "failed to write DoQ response");
+            return;
+        }
+        Err(_) => {
+            query_debug!(state, peer = %state.query_log.client(peer), "DoQ response write timed out");
+            return;
+        }
     }
     let _ = send.finish();
 }
@@ -1115,6 +1122,19 @@ async fn handle_doh3_connection(
                         Ok(permit) => permit,
                         Err(_) => {
                             query_debug!(state, peer = %state.query_log.client(peer), "rejecting DoH3 request: too many in-flight requests");
+                            tokio::spawn(async move {
+                                if let Ok(Ok((_request, mut stream))) =
+                                    timeout(request_timeout, resolver.resolve_request()).await
+                                {
+                                    let _ = send_h3_response(
+                                        &mut stream,
+                                        StatusCode::TOO_MANY_REQUESTS,
+                                        "text/plain; charset=utf-8",
+                                        b"too many in-flight requests\n",
+                                    )
+                                    .await;
+                                }
+                            });
                             continue;
                         }
                     };
@@ -1765,6 +1785,14 @@ async fn handle(state: &AppState, wire: &[u8], peer: SocketAddr, udp: bool) -> O
     Some(encoded)
 }
 
+fn resolve_timeout(state: &AppState) -> Duration {
+    state
+        .resolver
+        .timeout()
+        .saturating_mul(8)
+        .min(Duration::from_secs(30))
+}
+
 async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Message {
     if request.metadata.op_code != OpCode::Query {
         return error_response(request, ResponseCode::NotImp);
@@ -1855,11 +1883,8 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
         return error_response(request, ResponseCode::ServFail);
     };
 
-    let resolve_timeout = state
-        .resolver
-        .timeout()
-        .saturating_mul(8)
-        .min(std::time::Duration::from_secs(30));
+    let cache_generation = state.cache.generation();
+    let resolve_timeout = resolve_timeout(state);
     match tokio::time::timeout(
         resolve_timeout,
         state.resolver.resolve(request, client_dnssec_ok),
@@ -1931,7 +1956,10 @@ async fn process(state: &AppState, request: &Message, peer: SocketAddr) -> Messa
                     .resolver
                     .should_cache_answer(upstream.as_ref(), &query_name, authenticated)
                 {
-                    state.cache.insert(cache_key, &mut response).await
+                    state
+                        .cache
+                        .insert_if_generation(cache_key, &mut response, cache_generation)
+                        .await
                 } else {
                     query_debug!(state,
                         peer = %log_client,
@@ -2106,16 +2134,18 @@ async fn rewritten_response(
         return error_response(request, ResponseCode::ServFail);
     };
 
-    match state
-        .resolver
-        .resolve(&target_request, client_dnssec_ok)
-        .await
+    let cache_generation = state.cache.generation();
+    match tokio::time::timeout(
+        resolve_timeout(state),
+        state.resolver.resolve(&target_request, client_dnssec_ok),
+    )
+    .await
     {
-        Ok(ResolvedAnswer {
+        Ok(Ok(ResolvedAnswer {
             mut response,
             upstream,
             authenticated,
-        }) => {
+        })) => {
             let upstream_table = upstream
                 .as_ref()
                 .map(|upstream| upstream.table.as_str())
@@ -2185,7 +2215,10 @@ async fn rewritten_response(
                 &target_name,
                 authenticated,
             ) {
-                state.cache.insert(cache_key.clone(), &mut response).await
+                state
+                    .cache
+                    .insert_if_generation(cache_key.clone(), &mut response, cache_generation)
+                    .await
             } else {
                 query_debug!(state,
                     peer = %log_client,
@@ -2211,13 +2244,22 @@ async fn rewritten_response(
             finalize_response(request, &mut response, state.dnssec);
             response
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             warn!(
                 peer = %log_client,
                 name = %log_name,
                 target = %current,
                 %error,
                 "rewrite target resolution failed"
+            );
+            error_response(request, ResponseCode::ServFail)
+        }
+        Err(_) => {
+            warn!(
+                peer = %log_client,
+                name = %log_name,
+                target = %current,
+                "rewrite target resolution timed out"
             );
             error_response(request, ResponseCode::ServFail)
         }
@@ -2663,10 +2705,6 @@ fn is_special_ipv4(address: std::net::Ipv4Addr) -> bool {
         || (octets[0] == 100 && (64..=127).contains(&octets[1])) // 100.64.0.0/10
         || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0) // 192.0.0.0/24
         || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2) // 192.0.2.0/24
-        || (octets[0] == 192 && octets[1] == 31 && octets[2] == 196) // 192.31.196.0/24
-        || (octets[0] == 192 && octets[1] == 52 && octets[2] == 193) // 192.52.193.0/24
-        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99) // 192.88.99.0/24
-        || (octets[0] == 192 && octets[1] == 175 && octets[2] == 48) // 192.175.48.0/24
         || (octets[0] == 198 && matches!(octets[1], 18 | 19)) // 198.18.0.0/15
         || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100) // 198.51.100.0/24
         || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113) // 203.0.113.0/24
@@ -3195,10 +3233,6 @@ mod tests {
             "100.64.0.1",
             "192.0.0.9",
             "192.0.2.1",
-            "192.31.196.1",
-            "192.52.193.1",
-            "192.88.99.1",
-            "192.175.48.1",
             "198.51.100.1",
             "203.0.113.1",
             "224.0.0.1",
@@ -3227,6 +3261,10 @@ mod tests {
             "::",
             "1.1.1.1",
             "8.8.8.8",
+            "192.31.196.1",
+            "192.52.193.1",
+            "192.88.99.1",
+            "192.175.48.1",
             "2001:4860:4860::8888",
             "2606:4700:4700::1111",
         ] {

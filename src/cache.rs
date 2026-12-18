@@ -97,6 +97,10 @@ pub struct DnsCache {
     /// Serializes snapshot writes so a save that started before a purge cannot
     /// land after the purge's save and resurrect the removed entries.
     save_lock: tokio::sync::Mutex<()>,
+    /// Incremented by purges so a query that started before a purge cannot
+    /// insert its answer after the purge completed.
+    purge_generation: AtomicU64,
+    purge_lock: tokio::sync::RwLock<()>,
 }
 
 impl DnsCache {
@@ -134,6 +138,8 @@ impl DnsCache {
             max_entry_bytes,
             max_records,
             save_lock: tokio::sync::Mutex::new(()),
+            purge_generation: AtomicU64::new(0),
+            purge_lock: tokio::sync::RwLock::new(()),
         }
     }
 
@@ -149,6 +155,8 @@ impl DnsCache {
     /// Remove every entry whose name is `domain` or a subdomain of it.
     /// Returns the number of entries removed.
     pub async fn purge_domain(&self, domain: &str) -> usize {
+        let _purge = self.purge_lock.write().await;
+        self.purge_generation.fetch_add(1, Ordering::AcqRel);
         self.inner.run_pending_tasks().await;
         let keys: Vec<CacheKey> = self
             .inner
@@ -166,6 +174,8 @@ impl DnsCache {
 
     /// Remove every cached entry.  Returns the number of entries removed.
     pub async fn purge_all(&self) -> usize {
+        let _purge = self.purge_lock.write().await;
+        self.purge_generation.fetch_add(1, Ordering::AcqRel);
         self.inner.run_pending_tasks().await;
         let removed = self.inner.entry_count() as usize;
         self.inner.invalidate_all();
@@ -226,6 +236,28 @@ impl DnsCache {
         );
         self.inner.insert(key, entry).await;
         Some(ttl)
+    }
+
+    /// Snapshot id of the current purge generation.  Capture this before a
+    /// slow upstream lookup and pass it to [`Self::insert_if_generation`] so a
+    /// purge that completes during the lookup is not undone by the late answer.
+    pub fn generation(&self) -> u64 {
+        self.purge_generation.load(Ordering::Acquire)
+    }
+
+    /// Like [`Self::insert`], but skip the insertion if any purge happened
+    /// since `generation` was captured.
+    pub async fn insert_if_generation(
+        &self,
+        key: CacheKey,
+        response: &mut Message,
+        generation: u64,
+    ) -> Option<u32> {
+        let _purge = self.purge_lock.read().await;
+        if self.generation() != generation {
+            return None;
+        }
+        self.insert(key, response).await
     }
 
     /// Returns `(lifetime, negative, rewrite_ttls)`.
@@ -319,6 +351,15 @@ impl DnsCache {
                 Ok(Ok(entries)) => {
                     let mut count = 0usize;
                     for (key, entry) in entries {
+                        if entry.size > self.max_entry_bytes {
+                            warn!(
+                                path = %path.display(),
+                                size = entry.size,
+                                limit = self.max_entry_bytes,
+                                "skipping oversized cache snapshot entry"
+                            );
+                            continue;
+                        }
                         let records = entry.message.queries.len()
                             + entry.message.answers.len()
                             + entry.message.authorities.len()
@@ -1068,6 +1109,43 @@ mod tests {
 
         assert_eq!(cache.purge_all().await, 2);
         assert!(cache.get(&cache_key("other.test.")).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_generation_insert_is_skipped_after_purge() {
+        let cache = DnsCache::new(300, 60);
+        let generation = cache.generation();
+        let mut response = positive_response(120);
+        assert_eq!(
+            cache
+                .insert_if_generation(cache_key("example.com."), &mut response, generation)
+                .await,
+            Some(300)
+        );
+
+        // A query that started at the old generation must not repopulate the
+        // cache after a purge completed.
+        let stale = generation;
+        cache.purge_all().await;
+        let mut late = positive_response(120);
+        assert_eq!(
+            cache
+                .insert_if_generation(cache_key("late.example."), &mut late, stale)
+                .await,
+            None
+        );
+        assert!(cache.get(&cache_key("late.example.")).await.is_none());
+
+        // A query using the current generation can still insert.
+        let current = cache.generation();
+        let mut fresh = positive_response(120);
+        assert_eq!(
+            cache
+                .insert_if_generation(cache_key("fresh.example."), &mut fresh, current)
+                .await,
+            Some(300)
+        );
+        assert!(cache.get(&cache_key("fresh.example.")).await.is_some());
     }
 
     #[tokio::test]

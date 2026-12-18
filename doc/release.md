@@ -3,9 +3,10 @@
 [Back to README](../README.md)
 
 The `Release` GitHub workflow (`.github/workflows/release.yml`) runs when a
-`v*` tag is pushed.  It builds a static `x86_64-unknown-linux-musl` binary and
-publishes a reproducible archive, checksums, GitHub build provenance and
-Sigstore signatures.
+`v*` tag is pushed.  Before building, it checks that the tag matches the version
+in `Cargo.toml` and runs formatting, linting, tests and the fuzz type-check.  It
+then builds a static `x86_64-unknown-linux-musl` binary and publishes a
+reproducible archive, checksums, GitHub build provenance and Sigstore signatures.
 
 ## What makes the archive reproducible
 

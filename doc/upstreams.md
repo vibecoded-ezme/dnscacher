@@ -171,8 +171,8 @@ The first non-retryable response wins.  If every endpoint fails, the last
 retryable response (SERVFAIL, REFUSED, FORMERR or NOTIMP) is returned if one
 was received; otherwise the query fails with SERVFAIL.  When local DNSSEC
 validation is enabled, a candidate whose answer fails validation is skipped and
-the next candidate is tried; SERVFAIL is returned only when every candidate is
-bogus or unreachable.
+the next candidate is tried; the last-retryable-response fallback is not used
+there, and SERVFAIL is returned once every candidate is bogus or unreachable.
 
 ```text
 [dns.1] doq -> doh3 -> dot -> doh -> ipv6 -> ipv4

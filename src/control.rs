@@ -8,6 +8,9 @@
 //! PURGE example.com   ->  OK 12
 //! PURGE-ALL           ->  OK 340
 //! ```
+//!
+//! A purge that succeeded in memory but could not write the snapshots replies
+//! `OK <count> warning: ...` so the client can report both facts.
 
 use std::{
     io::ErrorKind,
@@ -251,7 +254,14 @@ async fn handle(stream: UnixStream, cache: Arc<DnsCache>, config: CacheConfig) -
                 info!(removed, "purged the whole cache");
                 format!("OK {removed}")
             }
-            Err(error) => format!("ERR failed to save cache snapshots: {error:#}"),
+            Err(error) => {
+                let warning = format!("failed to save cache snapshots: {error:#}");
+                warn!(removed, %warning, "purged the whole cache in memory");
+                format!(
+                    "OK {removed} warning: {}",
+                    warning.replace(['\n', '\r'], " ")
+                )
+            }
         }
     } else if let Some(raw_domain) = command.strip_prefix("PURGE ") {
         match normalize_purge_domain(raw_domain) {
@@ -262,7 +272,14 @@ async fn handle(stream: UnixStream, cache: Arc<DnsCache>, config: CacheConfig) -
                         info!(%domain, removed, "purged cached domain");
                         format!("OK {removed}")
                     }
-                    Err(error) => format!("ERR failed to save cache snapshots: {error:#}"),
+                    Err(error) => {
+                        let warning = format!("failed to save cache snapshots: {error:#}");
+                        warn!(%domain, removed, %warning, "purged cached domain in memory");
+                        format!(
+                            "OK {removed} warning: {}",
+                            warning.replace(['\n', '\r'], " ")
+                        )
+                    }
                 }
             }
             Err(error) => format!("ERR {error}"),

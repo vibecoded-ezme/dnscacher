@@ -138,14 +138,24 @@ const MAX_PEM_BYTES: u64 = 4 * 1024 * 1024;
 /// are configuration, but an accidental or hostile huge file should not be
 /// able to consume unbounded memory.
 pub(crate) fn read_pem_file(path: &Path) -> Result<Vec<u8>> {
-    let file =
-        std::fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    if file
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path);
+    let file = file.with_context(|| format!("failed to open {}", path.display()))?;
+    let metadata = file
         .metadata()
-        .with_context(|| format!("failed to stat {}", path.display()))?
-        .len()
-        > MAX_PEM_BYTES
-    {
+        .with_context(|| format!("failed to stat {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    if metadata.len() > MAX_PEM_BYTES {
         bail!("{} is too large", path.display());
     }
     let mut bytes = Vec::new();

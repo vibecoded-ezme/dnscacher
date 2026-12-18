@@ -221,13 +221,17 @@ fn doh_key(host: &str, hints: &[IpAddr]) -> String {
 /// timeout on every DNSKEY/DS/NSEC lookup in a validation chain.
 const ADDRESS_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// How long a successful address remains preferred before normal ordering (or
+/// fresh health) applies again.
+const ADDRESS_PREFERRED_TTL: Duration = Duration::from_secs(600);
+
 /// Remembers which address last worked and which addresses recently failed.
 /// The working address is tried first; failed addresses are skipped briefly.
 /// When every address is in cooldown the configured order is used again, so a
 /// recovered address is never permanently excluded.
 #[derive(Default)]
 struct AddressHealth {
-    preferred: HashMap<(String, u16), SocketAddr>,
+    preferred: HashMap<(String, u16), (SocketAddr, Instant)>,
     failed: HashMap<DoqKey, Instant>,
 }
 
@@ -251,7 +255,18 @@ impl AddressHealth {
         });
 
         let host = host.to_ascii_lowercase();
-        let preferred = self.preferred.get(&(host.clone(), port)).copied();
+        let preferred_key = (host.clone(), port);
+        let preferred = self
+            .preferred
+            .get(&preferred_key)
+            .copied()
+            .filter(|(_, selected_at)| {
+                now.saturating_duration_since(*selected_at) < ADDRESS_PREFERRED_TTL
+            })
+            .map(|(address, _)| address);
+        if preferred.is_none() {
+            self.preferred.remove(&preferred_key);
+        }
         let mut ordered = Vec::with_capacity(addresses.len());
         if let Some(address) = preferred {
             if addresses.contains(&address) && !self.failed.contains_key(&(host.clone(), address)) {
@@ -275,7 +290,8 @@ impl AddressHealth {
     fn succeeded(&mut self, host: &str, address: SocketAddr) {
         let host = host.to_ascii_lowercase();
         self.failed.remove(&(host.clone(), address));
-        self.preferred.insert((host, address.port()), address);
+        self.preferred
+            .insert((host, address.port()), (address, Instant::now()));
     }
 
     fn failed(&mut self, host: &str, address: SocketAddr) {
@@ -286,7 +302,11 @@ impl AddressHealth {
         let host = host.to_ascii_lowercase();
         self.failed.insert((host.clone(), address), now);
         let key = (host, address.port());
-        if self.preferred.get(&key) == Some(&address) {
+        if self
+            .preferred
+            .get(&key)
+            .is_some_and(|(preferred, _)| *preferred == address)
+        {
             self.preferred.remove(&key);
         }
     }
@@ -1389,6 +1409,9 @@ async fn exchange_dot(
 /// the former indicate that the address itself is unusable.
 fn is_transport_failure(error: &anyhow::Error) -> bool {
     for cause in error.chain() {
+        if cause.is::<tokio::time::error::Elapsed>() || cause.is::<quinn::ConnectionError>() {
+            return true;
+        }
         if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
             match io_error.kind() {
                 std::io::ErrorKind::TimedOut

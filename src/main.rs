@@ -269,10 +269,14 @@ async fn purge_cache(config: &Config, domain: Option<&str>) -> Result<()> {
         tried_socket = true;
         match control::request(path, &command).await {
             Ok(response) => {
-                if let Some(count) = response.strip_prefix("OK ") {
-                    match count.trim().parse::<usize>() {
+                if let Some(rest) = response.strip_prefix("OK ") {
+                    let mut parts = rest.splitn(2, " warning: ");
+                    match parts.next().unwrap_or("").trim().parse::<usize>() {
                         Ok(removed) => {
                             print_purge_result(domain, removed);
+                            if let Some(warning) = parts.next() {
+                                eprintln!("warning: {warning}");
+                            }
                             return Ok(());
                         }
                         Err(_) => bail!("malformed response from control socket: {response:?}"),

@@ -3,7 +3,7 @@
 [Back to README](../README.md) · [Building](build.md)
 
 This page lists the development checks used by the project and how to run them
-locally.  Run commands from `main/` (the directory containing `Cargo.toml`).
+locally.  Run commands from the repository root (the directory containing `Cargo.toml`).
 
 ## Toolchain and one-time setup
 
@@ -190,9 +190,11 @@ regressions.
 ## Automated CI
 
 GitHub Actions runs `.github/workflows/ci.yml` for formatting, clippy, tests,
-`cargo audit`, `cargo deny check` and fuzz target type-checking.  GitLab CI uses
-`.gitlab-ci.yml` for the same checks.  The tag-triggered release workflow is
-documented in [release.md](release.md).
+`cargo audit` (both `Cargo.lock` and `fuzz/Cargo.lock`), `cargo deny check`,
+fuzz target type-checking and an `aarch64-unknown-linux-musl` compile check.
+GitLab CI uses `.gitlab-ci.yml` for the same checks.  The tag-triggered release
+workflow runs the same tests and refuses to publish when the tag name does not
+match the version in `Cargo.toml`; it is documented in [release.md](release.md).
 
 ## Full pre-commit / CI check
 
@@ -203,8 +205,11 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --release --locked
 cargo audit
+cargo audit --file fuzz/Cargo.lock
 cargo deny check
-cargo check --manifest-path fuzz/Cargo.toml
+cargo check --manifest-path fuzz/Cargo.toml --locked
+rustup target add aarch64-unknown-linux-musl
+cargo check --locked --target aarch64-unknown-linux-musl
 ```
 
 For a release build, also run:

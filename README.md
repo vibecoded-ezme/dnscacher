@@ -74,6 +74,10 @@ Copy `example-config.toml` to `/etc/dnscacher.toml` for a system-wide setup.
 | [doc/release.md](doc/release.md) | reproducible builds, Sigstore signing and release verification |
 | [example-config.toml](example-config.toml) | complete annotated configuration |
 
+## Maintainer
+
+ez-me <66479626+ez-me@users.noreply.github.com>
+
 ## License
 
 MIT.  See [LICENSE](LICENSE).

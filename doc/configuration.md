@@ -78,13 +78,16 @@ tls_ca_file = "/etc/dnscacher/upstream-ca.pem" # optional private upstream CA
 ```
 
 - `persistent` is loaded at startup, written every five minutes and on clean
-  shutdown.  `temporary` is written every 15 seconds and removed on clean
-  shutdown; it exists so a crash does not throw the cache away.  Both are
-  postcard-encoded snapshots and may be omitted.  Snapshots are written atomically
-  through a `0600` temporary file, refuse a symlink at the snapshot path, and
-  are bounded in size before decoding.
+  shutdown.  `temporary` is written every 15 seconds; it exists so a crash does
+  not throw the cache away.  When `persistent` is also configured it is removed
+  on clean shutdown, and when `temporary` is the only snapshot it is saved on
+  clean shutdown.  Both are postcard-encoded snapshots and may be omitted.
+  Snapshots are written atomically through a `0600` temporary file, resolve a
+  symlinked parent directory once (for systemd's `StateDirectory`) and pin the
+  resolved path, refuse a symlink at the snapshot file itself, and are bounded
+  in size before decoding.
 - `control` is a Unix socket (created with mode `0600`) that accepts purge
-  commands from the same binary.  See [Purging the cache](doc/build.md#purging-the-cache).
+  commands from the same binary.  See [Purging the cache](build.md#purging-the-cache).
 - `[server.rate_limit]` is a token bucket keyed by client IP.  It is enabled
   by default at 50 qps with `burst = qps`; `qps` is the sustained query rate and
   `burst` the maximum short-term burst.  When a client exceeds it, UDP queries
@@ -165,7 +168,7 @@ tls_ca_file = "/etc/dnscacher/upstream-ca.pem" # optional private upstream CA
 
 Each numbered table is a group of endpoints.  A group can contain several
 transports; every produced endpoint participates in the priority strategy.
-See [doc/upstreams.md](doc/upstreams.md) for routing, failover and cache
+See [upstreams.md](upstreams.md) for routing, failover and cache
 behavior in detail.
 
 ```toml
@@ -304,7 +307,7 @@ upstream was contacted.
 Upstream health transitions are logged too: after three consecutive failures a
 table is marked unhealthy, and the first success logs `upstream recovered`.
 
-For service-specific log settings, see [doc/distros.md](doc/distros.md).
+For service-specific log settings, see [distros.md](distros.md).
 
 ### DNSSEC
 
@@ -462,7 +465,7 @@ local hosts address or PTR record always wins.
 
 ### Resource limits and DoS
 
-See [doc/security.md](doc/security.md) for the full threat model and hardening
+See [security.md](security.md) for the full threat model and hardening
 checklist.
 
 - UDP, DoQ and DoH3 processing each have a global in-flight cap of 1024
@@ -476,8 +479,8 @@ checklist.
   all have hard size limits.  TCP, DoT, DoH, DoQ and upstream attempts have
   timeouts.  `[server.limits]` also bounds record counts per message.
 - Snapshot writes and reads are performed relative to a pinned directory
-  descriptor with `O_NOFOLLOW`, `O_EXCL` and `renameat`, so a symlink or a
-  directory swap cannot redirect the operation.
+  descriptor with `O_NOFOLLOW`, `O_EXCL` and `renameat`, so a symlink at the
+  snapshot file or a directory swap cannot redirect the operation.
 - These bounds protect memory and CPU, but no application-level limit can stop
   a volumetric flood.  For an internet-facing resolver also use a firewall,
   provider DDoS protection, and OS-level connection/rate limits.
@@ -490,7 +493,7 @@ checklist.
   repeated identical answers per client network and question, truncating
   over-limit UDP replies so clients retry over TCP.  Tune `rrl_qps`/`rrl_burst`
   or disable it only when an upstream or firewall already handles reflection.
-  See [doc/security.md](doc/security.md).
+  See [security.md](security.md).
 - Upstream hostnames are resolved through the system resolver unless the table
   supplies `ipv4`/`ipv6` hints.  If the system resolver points at dnscacher
   itself, configure hints or a separate bootstrap resolver to avoid a loop.

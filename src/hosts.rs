@@ -7,7 +7,6 @@
 
 use std::{
     collections::HashMap,
-    fs::File,
     io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
@@ -26,18 +25,14 @@ pub struct Addresses {
     pub v6: Vec<Ipv6Addr>,
 }
 
-#[derive(Debug, Clone)]
-struct DenyPattern {
-    pattern: String,
-    address: Option<IpAddr>,
-}
-
 #[derive(Debug, Default)]
 pub struct Hosts {
     entries: HashMap<String, Addresses>,
     ptr_v4: HashMap<Ipv4Addr, String>,
     ptr_v6: HashMap<Ipv6Addr, String>,
-    deny: Vec<DenyPattern>,
+    deny_suffix: HashMap<String, (usize, Option<IpAddr>)>,
+    deny_wildcard: HashMap<String, (usize, Option<IpAddr>)>,
+    deny_len: usize,
 }
 
 impl Hosts {
@@ -98,10 +93,50 @@ impl Hosts {
     /// Returns the matched deny pattern's optional address.
     pub fn denied(&self, name: &str) -> Option<Option<IpAddr>> {
         let name = normalize_lookup_name(name);
-        self.deny
-            .iter()
-            .find(|entry| domain_matches(&entry.pattern, &name))
-            .map(|entry| entry.address)
+        if name.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, Option<IpAddr>)> = None;
+        let mut start = 0usize;
+        loop {
+            let suffix = &name[start..];
+            if let Some(found) = self.deny_suffix.get(suffix) {
+                if best.is_none_or(|(index, _)| found.0 < index) {
+                    best = Some(*found);
+                }
+            }
+            if start > 0 {
+                if let Some(found) = self.deny_wildcard.get(suffix) {
+                    if best.is_none_or(|(index, _)| found.0 < index) {
+                        best = Some(*found);
+                    }
+                }
+            }
+            match suffix.find('.') {
+                Some(offset) => start += offset + 1,
+                None => break,
+            }
+        }
+        best.map(|(_, address)| address)
+    }
+
+    fn push_deny(&mut self, pattern: String, address: Option<IpAddr>) {
+        if self.deny_len >= MAX_HOSTS_ENTRIES {
+            return;
+        }
+        let index = self.deny_len;
+        self.deny_len += 1;
+        let (wildcard, bare) = match pattern.strip_prefix("*.") {
+            Some(rest) => (true, rest),
+            None => (false, pattern.strip_prefix('.').unwrap_or(&pattern)),
+        };
+        let bare = bare.to_string();
+        let map = if wildcard {
+            &mut self.deny_wildcard
+        } else {
+            &mut self.deny_suffix
+        };
+        map.entry(bare).or_insert((index, address));
     }
 
     /// Resolve an `in-addr.arpa` or `ip6.arpa` name to the first hostname
@@ -134,11 +169,8 @@ impl Hosts {
             for host in &fields[1..] {
                 if let Some(host) = normalize_hostname(host) {
                     if is_deny_entry {
-                        if self.deny.len() < MAX_HOSTS_ENTRIES {
-                            self.deny.push(DenyPattern {
-                                pattern: host,
-                                address: Some(address),
-                            });
+                        if self.deny_len < MAX_HOSTS_ENTRIES {
+                            self.push_deny(host, Some(address));
                             blocks += 1;
                         }
                     } else {
@@ -178,13 +210,10 @@ impl Hosts {
 
         let count = patterns.len();
         for pattern in patterns {
-            if self.deny.len() >= MAX_HOSTS_ENTRIES {
+            if self.deny_len >= MAX_HOSTS_ENTRIES {
                 break;
             }
-            self.deny.push(DenyPattern {
-                pattern,
-                address: address_hint,
-            });
+            self.push_deny(pattern, address_hint);
         }
 
         (0, count)
@@ -217,7 +246,22 @@ impl Hosts {
 }
 
 fn read_limited(path: &Path) -> std::io::Result<String> {
-    let file = File::open(path)?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "hosts file is not a regular file",
+        ));
+    }
     let mut text = String::new();
     file.take(MAX_HOSTS_FILE_BYTES + 1)
         .read_to_string(&mut text)?;
@@ -343,6 +387,7 @@ fn normalize_block_pattern(token: &str) -> Option<String> {
     Some(token.to_ascii_lowercase())
 }
 
+#[cfg(test)]
 fn domain_matches(pattern: &str, name: &str) -> bool {
     let name = name.trim_end_matches('.');
     let pattern = pattern.trim_end_matches('.');

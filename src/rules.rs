@@ -20,9 +20,8 @@
 //! other modifier makes the rule invalid, as in AdGuard's syntax.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt,
-    fs::File,
     io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
@@ -76,6 +75,13 @@ struct RewriteRule {
 pub struct RuleSet {
     rewrites: Vec<RewriteRule>,
     exceptions: Vec<Pattern>,
+    /// Indexes so a query only inspects rules that can match its name.
+    suffix_rules: HashMap<String, Vec<usize>>,
+    exact_rules: HashMap<String, Vec<usize>>,
+    glob_rules: Vec<usize>,
+    suffix_exceptions: HashMap<String, Vec<usize>>,
+    exact_exceptions: HashMap<String, Vec<usize>>,
+    glob_exceptions: Vec<usize>,
 }
 
 impl RuleSet {
@@ -120,7 +126,7 @@ impl RuleSet {
     /// Look up the rewrite policy for a query name and record type.
     pub fn rewrite(&self, name: &str, query_type: RecordType) -> Option<Rewrite> {
         let name = normalize_name(name);
-        if self.exceptions.iter().any(|pattern| pattern.matches(&name)) {
+        if self.exception_matches(&name) {
             return None;
         }
 
@@ -129,10 +135,34 @@ impl RuleSet {
         let mut cname: Option<(usize, Name)> = None;
         let mut records: Vec<RData> = Vec::new();
 
-        for rule in &self.rewrites {
-            if !rule.pattern.matches(&name) {
-                continue;
+        let mut candidates = Vec::new();
+        if let Some(exact) = self.exact_rules.get(&name) {
+            candidates.extend(exact.iter().copied());
+        }
+        let mut start = 0usize;
+        if !name.is_empty() {
+            loop {
+                let suffix = &name[start..];
+                if let Some(found) = self.suffix_rules.get(suffix) {
+                    candidates.extend(found.iter().copied());
+                }
+                match suffix.find('.') {
+                    Some(offset) => start += offset + 1,
+                    None => break,
+                }
             }
+        }
+        candidates.extend(
+            self.glob_rules
+                .iter()
+                .copied()
+                .filter(|&index| self.rewrites[index].pattern.matches(&name)),
+        );
+        candidates.sort_unstable();
+        candidates.dedup();
+
+        for index in candidates {
+            let rule = &self.rewrites[index];
             if let Some(filter) = &rule.dnstype {
                 if !filter.allows(query_type) {
                     continue;
@@ -190,6 +220,69 @@ impl RuleSet {
         })
     }
 
+    fn exception_matches(&self, name: &str) -> bool {
+        if self
+            .exact_exceptions
+            .get(name)
+            .is_some_and(|list| !list.is_empty())
+        {
+            return true;
+        }
+        if !name.is_empty() {
+            let mut start = 0usize;
+            loop {
+                let suffix = &name[start..];
+                if self
+                    .suffix_exceptions
+                    .get(suffix)
+                    .is_some_and(|list| !list.is_empty())
+                {
+                    return true;
+                }
+                match suffix.find('.') {
+                    Some(offset) => start += offset + 1,
+                    None => break,
+                }
+            }
+        }
+        self.glob_exceptions
+            .iter()
+            .any(|&index| self.exceptions[index].matches(name))
+    }
+
+    fn rebuild_index(&mut self) {
+        let mut suffix_rules: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut exact_rules: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut glob_rules = Vec::new();
+        for (index, rule) in self.rewrites.iter().enumerate() {
+            index_pattern(
+                &rule.pattern,
+                index,
+                &mut suffix_rules,
+                &mut exact_rules,
+                &mut glob_rules,
+            );
+        }
+        let mut suffix_exceptions: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut exact_exceptions: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut glob_exceptions = Vec::new();
+        for (index, pattern) in self.exceptions.iter().enumerate() {
+            index_pattern(
+                pattern,
+                index,
+                &mut suffix_exceptions,
+                &mut exact_exceptions,
+                &mut glob_exceptions,
+            );
+        }
+        self.suffix_rules = suffix_rules;
+        self.exact_rules = exact_rules;
+        self.glob_rules = glob_rules;
+        self.suffix_exceptions = suffix_exceptions;
+        self.exact_exceptions = exact_exceptions;
+        self.glob_exceptions = glob_exceptions;
+    }
+
     /// Build a rule set from in-memory text.  Exposed for fuzzing and tests.
     pub fn parse_text(text: &str) -> Self {
         let entries: Vec<(String, String)> = text
@@ -235,12 +328,28 @@ impl RuleSet {
                 }
             }
         }
+        set.rebuild_index();
         set
     }
 }
 
 fn read_limited(path: &Path) -> std::io::Result<String> {
-    let file = File::open(path)?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "rewrite rules file is not a regular file",
+        ));
+    }
     let mut text = String::new();
     file.take(MAX_RULE_FILE_BYTES + 1)
         .read_to_string(&mut text)?;
@@ -678,6 +787,20 @@ enum PatternKind {
         start_anchor: bool,
         end_anchor: bool,
     },
+}
+
+fn index_pattern(
+    pattern: &Pattern,
+    index: usize,
+    suffix: &mut HashMap<String, Vec<usize>>,
+    exact: &mut HashMap<String, Vec<usize>>,
+    globs: &mut Vec<usize>,
+) {
+    match &pattern.kind {
+        PatternKind::DomainSuffix(value) => suffix.entry(value.clone()).or_default().push(index),
+        PatternKind::Exact(value) => exact.entry(value.clone()).or_default().push(index),
+        PatternKind::Glob { .. } => globs.push(index),
+    }
 }
 
 impl Pattern {
